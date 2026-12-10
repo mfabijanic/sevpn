@@ -46,6 +46,8 @@ pub enum AppMsg {
     SaveConnection { name: String, toml: String, password: Option<String> },
     PasswordSelected,
     SetPassword(String, String),
+    /// Lift a held kill switch.
+    Unblock,
     DeleteSelected,
     Delete(String),
     DiagnoseSelected,
@@ -130,6 +132,11 @@ impl App {
             .unwrap_or_default()
     }
 
+    /// Connection whose kill switch still blocks traffic although the VPN is down.
+    fn held(&self) -> Option<&ConnectionSummary> {
+        self.connections.iter().find(|c| c.killswitch_held && !c.state.is_active())
+    }
+
     fn summary_field(&self, f: impl Fn(&ConnectionSummary) -> String) -> String {
         self.current().map(f).unwrap_or_default()
     }
@@ -141,7 +148,11 @@ impl App {
         for c in &self.connections {
             let row = adw::ActionRow::builder()
                 .title(&c.name)
-                .subtitle(format!("{} · {}", c.state.label(), c.server))
+                .subtitle(if c.killswitch_held && !c.state.is_active() {
+                    format!("{} · {}", c.state.label(), t!("label.killswitch_held"))
+                } else {
+                    format!("{} · {}", c.state.label(), c.server)
+                })
                 .activatable(true)
                 .build();
             row.set_widget_name(&c.name);
@@ -350,6 +361,17 @@ impl Component for App {
                                     },
                                     connect_clicked => AppMsg::ToggleSelected,
                                 },
+                            },
+                            add_top_bar = &adw::Banner {
+                                set_button_label: Some(&t!("gui.killswitch_unblock")),
+                                #[watch]
+                                set_title: &model
+                                    .held()
+                                    .map(|c| t!("gui.killswitch_held", name = c.name).into_owned())
+                                    .unwrap_or_default(),
+                                #[watch]
+                                set_revealed: model.held().is_some(),
+                                connect_button_clicked => AppMsg::Unblock,
                             },
 
                             #[wrap(Some)]
@@ -733,6 +755,11 @@ impl Component for App {
                     let r = client::call(|p| async move { p.set_password(&name, &pw).await }).await;
                     CmdOut::Done(r.map(|_| Some(t!("gui.password_saved").into_owned())))
                 });
+            }
+            AppMsg::Unblock => {
+                if let Some(c) = self.held() {
+                    sender.input(AppMsg::Disconnect(c.name.clone()));
+                }
             }
             AppMsg::DeleteSelected => {
                 if let Some(name) = self.selected.clone() {

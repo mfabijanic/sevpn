@@ -82,30 +82,38 @@ impl ksni::Tray for Tray {
             let name = c.name.clone();
             let active = c.state.is_active();
             let label = format!("{} — {}", c.name, c.state.label());
+            let mut submenu: Vec<MenuItem<Self>> = Vec::new();
+            if c.killswitch_held && !active {
+                let name = c.name.clone();
+                submenu.push(
+                    StandardItem {
+                        label: t!("gui.killswitch_unblock").into_owned(),
+                        activate: Box::new(move |this: &mut Self| {
+                            this.sender.emit(AppMsg::Disconnect(name.clone()));
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
             let action_label = if active { t!("gui.disconnect") } else { t!("gui.connect") };
-            items.push(
-                SubMenu {
-                    label,
-                    submenu: vec![
-                        StandardItem {
-                            label: action_label.into_owned(),
-                            enabled: !c.state.is_busy(),
-                            activate: Box::new(move |this: &mut Self| {
-                                let msg = if active {
-                                    AppMsg::Disconnect(name.clone())
-                                } else {
-                                    AppMsg::Connect(name.clone())
-                                };
-                                this.sender.emit(msg);
-                            }),
-                            ..Default::default()
-                        }
-                        .into(),
-                    ],
+            submenu.push(
+                StandardItem {
+                    label: action_label.into_owned(),
+                    enabled: !c.state.is_busy(),
+                    activate: Box::new(move |this: &mut Self| {
+                        let msg = if active {
+                            AppMsg::Disconnect(name.clone())
+                        } else {
+                            AppMsg::Connect(name.clone())
+                        };
+                        this.sender.emit(msg);
+                    }),
                     ..Default::default()
                 }
                 .into(),
             );
+            items.push(SubMenu { label, submenu, ..Default::default() }.into());
         }
         if !items.is_empty() {
             items.push(MenuItem::Separator);

@@ -236,7 +236,7 @@ async fn pick(proxy: &Manager1Proxy<'_>, explicit: &Option<String>) -> String {
         }
         1 => all[0].name.clone(),
         _ => {
-            let active: Vec<_> = all.iter().filter(|c| c.state.is_active()).collect();
+            let active: Vec<_> = all.iter().filter(|c| c.state.is_active() || c.killswitch_held).collect();
             if active.len() == 1 {
                 return active[0].name.clone();
             }
@@ -265,6 +265,9 @@ fn print_status(st: &Status, brief: bool) {
     if let Some(e) = &st.error {
         row(&t!("label.error"), &e.message());
     }
+    if st.killswitch_held {
+        row(&t!("label.killswitch"), &t!("label.killswitch_held"));
+    }
     row(&t!("label.session"), &st.session.status);
     row(&t!("label.server"), &st.session.server);
     row(&t!("label.protocol"), &st.session.protocol);
@@ -287,10 +290,12 @@ fn print_status(st: &Status, brief: bool) {
                 println!("    {r}");
             }
         }
-        row(
-            &t!("label.killswitch"),
-            &if st.killswitch { t!("label.yes") } else { t!("label.no") },
-        );
+        if !st.killswitch_held {
+            row(
+                &t!("label.killswitch"),
+                &if st.killswitch { t!("label.yes") } else { t!("label.no") },
+            );
+        }
         if st.ipv6_leak_blocked {
             row(&t!("label.ipv6_leak"), &t!("label.blocked"));
         }
@@ -333,8 +338,13 @@ async fn main() {
             }
             for c in all {
                 let err = c.error.map(|e| format!("  ({})", e.message())).unwrap_or_default();
+                let held = if c.killswitch_held {
+                    format!("  [{}: {}]", t!("label.killswitch"), t!("label.killswitch_held"))
+                } else {
+                    String::new()
+                };
                 println!(
-                    "{:<16} {:<14} {}:{} / {}{err}",
+                    "{:<16} {:<14} {}:{} / {}{err}{held}",
                     c.name,
                     c.state.label(),
                     c.server,
@@ -369,6 +379,9 @@ async fn main() {
                             ConnState::Failed => {
                                 let code = sevpn_core::api::ErrorCode::parse(&args.error_code);
                                 eprintln!("{}", code.message(&args.error_param));
+                                if status(&proxy, &name).await.killswitch_held {
+                                    eprintln!("{}", t!("cli.killswitch_held", name = name));
+                                }
                                 std::process::exit(1);
                             }
                             s => println!("  {}...", s.label()),

@@ -40,6 +40,9 @@ pub struct Persisted {
     pub nm: Option<NmState>,
     pub script: Option<ScriptState>,
     pub killswitch: bool,
+    /// The VPN dropped and the kill switch still blocks traffic.
+    #[serde(default)]
+    pub killswitch_held: bool,
     /// IPv6 leak protection table loaded.
     #[serde(default)]
     pub ipv6_leak: bool,
@@ -50,6 +53,27 @@ pub struct Persisted {
     #[serde(default)]
     pub local_nets: Vec<LocalNet>,
     pub connected_since: Option<u64>,
+}
+
+impl Persisted {
+    /// Whether the kill switch must keep blocking when the VPN goes down without the user
+    /// asking for it: it was up before. A first connect that fails blocks nothing.
+    fn keeps_killswitch(&self) -> bool {
+        self.killswitch && (self.killswitch_held || self.connected_since.is_some())
+    }
+
+    /// What is left when only the kill switch stays.
+    fn held(&self) -> Persisted {
+        Persisted {
+            interface: self.interface.clone(),
+            account: self.account.clone(),
+            server_ips: self.server_ips.clone(),
+            killswitch: true,
+            killswitch_held: true,
+            local_nets: self.local_nets.clone(),
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Default)]
@@ -341,12 +365,13 @@ impl Manager {
         Ok(name)
     }
 
-    async fn sync_account(&self, name: &str, conn: &Connection) -> Result<(), SevpnError> {
+    /// `server`: the host name of the configuration, or an address of it.
+    async fn sync_account(&self, name: &str, conn: &Connection, server: &str) -> Result<(), SevpnError> {
         let vpn = self.vpn()?;
         vpn.ensure_running().await?;
         vpn.sync_account(
             conn.account_name(name),
-            &conn.server,
+            server,
             conn.port,
             &conn.hub,
             &conn.username,
@@ -363,7 +388,7 @@ impl Manager {
             return Err(err(ErrorCode::InvalidPassword, ""));
         }
         let conn = self.load(name)?;
-        self.sync_account(name, &conn).await?;
+        self.sync_account(name, &conn, &conn.server).await?;
         self.vpn()?
             .set_password(conn.account_name(name), password, conn.auth_type.as_vpncmd())
             .await?;
@@ -463,13 +488,16 @@ impl Manager {
             let _guard = lock.lock().await;
             match me.do_connect(&name_owned, &conn).await {
                 Ok(()) => {
-                    me.with_persisted(&name_owned, |p| p.connected_since = Some(now()));
+                    me.with_persisted(&name_owned, |p| {
+                        p.connected_since = Some(now());
+                        p.killswitch_held = false;
+                    });
                     me.set_state(&name_owned, ConnState::Connected, None).await;
                 }
                 Err(e) => {
                     let (code, param) = e.code();
                     error!("{name_owned}: connect failed: {code:?} {param}");
-                    me.cleanup(&name_owned, &conn).await;
+                    me.dropped(&name_owned, &conn).await;
                     me.set_state(&name_owned, ConnState::Failed, Some(ErrorInfo { code, param })).await;
                 }
             }
@@ -488,22 +516,26 @@ impl Manager {
         let iface = conn.interface();
         let vpn = self.vpn()?;
 
-        // 1. SoftEther account in line with the configuration.
-        self.sync_account(name, conn).await?;
-
-        // 2. VPN server addresses and host routes through the physical gateway.
+        // 1. VPN server addresses and host routes through the physical gateway.
         // IPv4 and IPv6 (A and AAAA): vpnclient may use either.
+        let previous = self.persisted(name);
         let mut resolved: Vec<IpAddr> = Vec::new();
         if let Ok(ip) = conn.server_ip.parse::<IpAddr>() {
             resolved.push(ip);
         }
-        if let Ok(addrs) = tokio::net::lookup_host((conn.server.as_str(), conn.port)).await {
+        // A held kill switch blocks DNS too: do not wait long, use the known addresses.
+        let wait = Duration::from_secs(if previous.killswitch_held { 5 } else { 60 });
+        let lookup = tokio::net::lookup_host((conn.server.as_str(), conn.port));
+        if let Ok(Ok(addrs)) = tokio::time::timeout(wait, lookup).await {
             for a in addrs {
                 let ip = a.ip().to_canonical();
                 if !resolved.contains(&ip) {
                     resolved.push(ip);
                 }
             }
+        }
+        if resolved.is_empty() && previous.killswitch_held {
+            resolved = previous.server_ips.clone();
         }
         if resolved.is_empty() {
             return Err(err(ErrorCode::ServerResolve, &conn.server));
@@ -559,6 +591,11 @@ impl Manager {
             self.with_persisted(name, |p| p.host_routes.push(r));
         }
 
+        // 2. SoftEther account in line with the configuration. With the kill switch vpnclient
+        // cannot resolve the host name, so it gets an address.
+        let server = account_server(conn, &server_ips);
+        self.sync_account(name, conn, &server).await?;
+
         // 3. Kill switch.
         let local_nets = self.local_nets(conn).await;
         self.with_persisted(name, |p| p.local_nets = local_nets.clone());
@@ -567,6 +604,13 @@ impl Manager {
                 .await
                 .map_err(|e| err(ErrorCode::Network, e.to_string()))?;
             self.with_persisted(name, |p| p.killswitch = true);
+        } else if previous.killswitch {
+            // Switched off in the configuration while it was holding.
+            killswitch::disable(name).await;
+            self.with_persisted(name, |p| {
+                p.killswitch = false;
+                p.killswitch_held = false;
+            });
         }
 
         // 4. SoftEther session.
@@ -822,6 +866,17 @@ impl Manager {
 
     /// Undo everything a (partial) connection changed.
     async fn cleanup(&self, name: &str, conn: &Connection) {
+        self.teardown(name, conn, false).await;
+    }
+
+    /// The VPN went down without the user asking for it: like `cleanup`, but an active
+    /// kill switch keeps blocking until the VPN is up again or the user disconnects.
+    async fn dropped(&self, name: &str, conn: &Connection) {
+        let hold = self.persisted(name).keeps_killswitch();
+        self.teardown(name, conn, hold).await;
+    }
+
+    async fn teardown(&self, name: &str, conn: &Connection, hold: bool) {
         let p = self.persisted(name);
         let iface = if p.interface.is_empty() { conn.interface() } else { p.interface.clone() };
         let account = if p.account.is_empty() { conn.account_name(name).to_string() } else { p.account.clone() };
@@ -838,7 +893,7 @@ impl Manager {
         for r in &p.local_routes {
             self.netlink.delete_route(r).await;
         }
-        if p.killswitch || conn.killswitch {
+        if !hold && (p.killswitch || conn.killswitch) {
             killswitch::disable(name).await;
         }
         if p.ipv6_leak || conn.block_ipv6_leak {
@@ -848,7 +903,12 @@ impl Manager {
             r.persisted = Persisted::default();
             r.session = SessionInfo::default();
         }
-        let _ = std::fs::remove_file(self.state_path(name));
+        if hold {
+            warn!("{name}: the kill switch keeps blocking traffic outside the VPN");
+            self.with_persisted(name, |x| *x = p.held());
+        } else {
+            let _ = std::fs::remove_file(self.state_path(name));
+        }
     }
 
     pub async fn disconnect(self: &Arc<Self>, name: &str) -> Result<(), SevpnError> {
@@ -894,6 +954,7 @@ impl Manager {
                     interface: conn.interface(),
                     state: r.map(|r| r.state).unwrap_or_default(),
                     error: r.and_then(|r| r.error.clone()),
+                    killswitch_held: r.is_some_and(|r| r.persisted.killswitch_held),
                     name,
                 })
             })
@@ -924,6 +985,7 @@ impl Manager {
             session,
             net,
             killswitch: p.killswitch,
+            killswitch_held: p.killswitch_held,
             ipv6_leak_blocked: p.ipv6_leak,
         })
     }
@@ -1095,7 +1157,12 @@ impl Manager {
     pub async fn recover(self: &Arc<Self>) {
         for name in self.names() {
             let path = self.state_path(&name);
-            let Ok(data) = std::fs::read(&path) else { continue };
+            let Ok(data) = std::fs::read(&path) else {
+                // Firewall tables without a state file block for no one.
+                killswitch::disable(&name).await;
+                leak::disable(&name).await;
+                continue;
+            };
             let Ok(p) = serde_json::from_slice::<Persisted>(&data) else {
                 let _ = std::fs::remove_file(&path);
                 continue;
@@ -1114,10 +1181,15 @@ impl Manager {
             };
             if established && self.backend_is_up(&name, &conn, &p.interface).await {
                 info!("{name}: still connected, taking over");
+                self.with_persisted(&name, |p| p.killswitch_held = false);
                 self.set_state(&name, ConnState::Connected, None).await;
             } else {
                 info!("{name}: cleaning up after previous run");
-                self.cleanup(&name, &conn).await;
+                self.dropped(&name, &conn).await;
+                if self.persisted(&name).killswitch_held {
+                    let info = ErrorInfo { code: ErrorCode::SessionFailed, param: String::new() };
+                    self.set_state(&name, ConnState::Failed, Some(info)).await;
+                }
             }
         }
     }
@@ -1187,7 +1259,7 @@ impl Manager {
                     .get(name)
                     .map(|r| r.session.status.clone())
                     .unwrap_or_default();
-                self.cleanup(name, &conn).await;
+                self.dropped(name, &conn).await;
                 self.set_state(
                     name,
                     ConnState::Failed,
@@ -1198,7 +1270,7 @@ impl Manager {
             Err(e) => {
                 warn!("{name}: vpncmd: {} ({})", e.message, e.code);
                 if !vpn.is_running().await {
-                    self.cleanup(name, &conn).await;
+                    self.dropped(name, &conn).await;
                     self.set_state(
                         name,
                         ConnState::Failed,
@@ -1217,7 +1289,8 @@ impl Manager {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(_, r)| r.state.is_active())
+            // Also a held kill switch: its state file does not outlive the service.
+            .filter(|(_, r)| r.state.is_active() || r.persisted.killswitch)
             .map(|(n, _)| n.clone())
             .collect();
         for name in active {
@@ -1226,7 +1299,62 @@ impl Manager {
     }
 }
 
+/// Server for the SoftEther account: with the kill switch an IPv4 address instead of the name.
+fn account_server(conn: &Connection, ips: &[IpAddr]) -> String {
+    match ips.iter().find(|ip| ip.is_ipv4()) {
+        Some(ip) if conn.killswitch => ip.to_string(),
+        _ => conn.server.clone(),
+    }
+}
+
 fn set_mode(path: &std::path::Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn up() -> Persisted {
+        Persisted {
+            interface: "vpn_x".into(),
+            server_ips: vec!["192.0.2.1".parse().unwrap()],
+            killswitch: true,
+            connected_since: Some(1),
+            ipv6_leak: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn killswitch_is_kept_only_after_a_connection() {
+        assert!(up().keeps_killswitch());
+        assert!(!Persisted { killswitch: false, ..up() }.keeps_killswitch());
+        // The first connect failed: nothing to protect yet.
+        assert!(!Persisted { connected_since: None, ..up() }.keeps_killswitch());
+        // A failed reconnect keeps it, however often.
+        let held = up().held();
+        assert!(held.connected_since.is_none() && !held.ipv6_leak);
+        assert!(held.keeps_killswitch() && held.held().keeps_killswitch());
+        assert_eq!(held.server_ips, up().server_ips);
+    }
+
+    #[test]
+    fn old_state_files_are_readable() {
+        let old = r#"{"interface":"vpn_x","account":"x","server_ips":[],"host_routes":[],
+            "nm":null,"script":null,"killswitch":true,"connected_since":5}"#;
+        let p: Persisted = serde_json::from_str(old).unwrap();
+        assert!(p.keeps_killswitch() && !p.killswitch_held);
+    }
+
+    #[test]
+    fn killswitch_connects_by_address() {
+        let ips: Vec<IpAddr> = vec!["2001:db8::1".parse().unwrap(), "192.0.2.1".parse().unwrap()];
+        let mut c = Connection { server: "vpn.example.com".into(), ..Default::default() };
+        assert_eq!(account_server(&c, &ips), "vpn.example.com");
+        c.killswitch = true;
+        assert_eq!(account_server(&c, &ips), "192.0.2.1");
+        assert_eq!(account_server(&c, &ips[..1]), "vpn.example.com");
+    }
 }

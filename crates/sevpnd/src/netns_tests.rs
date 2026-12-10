@@ -180,8 +180,16 @@ async fn nftables_rulesets() {
     assert!(udp.send_to(b"x", "203.0.113.5:9").await.is_err());
     leak::enable("test.conn", "vpn_t", &servers, &local).await.unwrap();
 
+    // Held kill switch: the VPN interface goes away, physical traffic stays blocked except
+    // to the VPN server, until the table is deleted.
+    ip("link del vpn_t");
+    assert!(nft::exists(&killswitch::table_name("test.conn")).await);
+    assert!(udp.send_to(b"x", "198.51.100.9:53").await.is_err());
+    assert!(udp.send_to(b"x", "192.0.2.10:443").await.is_ok());
+
     leak::disable("test.conn").await;
     killswitch::disable("test.conn").await;
     assert!(!leak::active("test.conn").await);
     assert!(!nft::exists(&killswitch::table_name("test.conn")).await);
+    assert!(udp.send_to(b"x", "198.51.100.9:53").await.is_ok());
 }

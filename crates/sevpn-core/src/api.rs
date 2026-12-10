@@ -245,6 +245,9 @@ pub struct ConnectionSummary {
     pub state: ConnState,
     #[serde(default)]
     pub error: Option<ErrorInfo>,
+    /// The VPN is down and the kill switch still blocks traffic; `Disconnect` lifts it.
+    #[serde(default)]
+    pub killswitch_held: bool,
 }
 
 /// SoftEther session information (from `AccountStatusGet`).
@@ -287,6 +290,9 @@ pub struct Status {
     pub session: SessionInfo,
     pub net: NetInfo,
     pub killswitch: bool,
+    /// See [`ConnectionSummary::killswitch_held`].
+    #[serde(default)]
+    pub killswitch_held: bool,
     /// IPv6 outside the VPN is blocked (all traffic through a VPN without IPv6).
     #[serde(default)]
     pub ipv6_leak_blocked: bool,
