@@ -76,7 +76,10 @@ if [[ $# -eq 0 ]]; then
         \( -path ./target -o -path ./local -o -path ./.git \
         -o -path ./packaging/arch/src -o -path ./packaging/arch/pkg \
         -o -name '*.pkg.tar.*' \) -prune -o -type f -print)
-    (cd "$root" && scan "sources" "${src[@]}")
+    # No subshell here: scan reports through $found.
+    pushd "$root" > /dev/null
+    scan "sources" "${src[@]}"
+    popd > /dev/null
 else
     n=0
     for arg in "$@"; do
