@@ -4,6 +4,7 @@ description = "SoftEther VPN client manager"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
@@ -25,7 +26,7 @@ serde_json.workspace = true
 # Ubuntu/Debian package with all three programs: scripts/build-deb.sh
 [package.metadata.deb]
 name = "sevpn"
-maintainer = "sevpn maintainers <maintainers@example.invalid>"
+maintainer = "Matej Fabijanić <3000364+mfabijanic@users.noreply.github.com>"
 copyright = "sevpn contributors"
 license-file = ["../../LICENSE", "0"]
 extended-description = """\

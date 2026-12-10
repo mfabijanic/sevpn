@@ -1,11 +1,12 @@
 # Arch Linux / Omarchy package built from this source tree:
 #   cd packaging/arch && makepkg -si
-# Maintainer: (set before publishing)
+# Maintainer: Matej Fabijanić <3000364+mfabijanic@users.noreply.github.com>
 
 pkgname=sevpn
-pkgver=0.3.1
+pkgver=0.4.0
 pkgrel=1
 pkgdesc='SoftEther VPN client manager: system service, CLI and GTK interface'
+url='https://github.com/mfabijanic/sevpn'
 arch=('x86_64' 'aarch64')
 license=('GPL-3.0-or-later')
 depends=('gtk4' 'libadwaita' 'dbus' 'polkit' 'gcc-libs' 'glibc')
