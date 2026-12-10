@@ -1,5 +1,7 @@
 # sevpn – SoftEther VPN client manager for Linux
 
+![sevpn main window with a connected VPN](docs/screenshot.png)
+
 - **sevpnd** – system service (D-Bus `net.sevpn.Manager1`). It controls the SoftEther
   `vpnclient`, and NetworkManager configures IP, routes (including DHCP option 121) and DNS
   on the `vpn_<nic>` interface. Without NetworkManager it falls back to dhclient with
