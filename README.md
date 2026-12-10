@@ -2,6 +2,9 @@
 
 ![sevpn main window with a connected VPN](docs/screenshot.png)
 
+This is an independent project. It is not affiliated with or endorsed by the SoftEther VPN
+Project.
+
 - **sevpnd** – system service (D-Bus `net.sevpn.Manager1`). It controls the SoftEther
   `vpnclient`, and NetworkManager configures IP, routes (including DHCP option 121) and DNS
   on the `vpn_<nic>` interface. Without NetworkManager it falls back to dhclient with
@@ -76,6 +79,23 @@ With the kill switch on, `allow_lan` also lets through the directly connected pr
 Changes apply to an active connection within seconds. On another network the listed addresses
 go to that network's router, so switch it off where you do not need it.
 
+## Kill switch
+
+`killswitch = true` ("Kill switch" in the connection editor) blocks all outgoing traffic that
+does not go through the VPN, with nftables. It takes effect while connecting and stays when the
+VPN drops, until the VPN is up again or you lift the block:
+
+- GUI and tray: **Unblock**
+- command line: `sevpnctl -c my down`
+- if the service does not respond: `sudo nft delete table inet sevpn_killswitch_my`
+  (characters other than letters and digits in the name become `_`)
+
+If the very first connection attempt fails, nothing stays blocked. Stopping the `sevpnd` service
+also lifts the block. While DNS is blocked, reconnecting uses the last known server addresses; if
+the server has moved, unblock first and connect again.
+
+Forwarded traffic, such as that of containers and virtual machines, is not blocked.
+
 ## IPv6
 
 - **IPv6 mode `auto` (default).** Like the Windows client, the VPN interface takes IPv6
@@ -89,6 +109,16 @@ go to that network's router, so switch it off where you do not need it.
 - **Without NetworkManager.** The kernel configures IPv6 from router advertisements. IPv6 DNS
   servers announced in router advertisements (RDNSS) are not used; list them in
   `dns_servers` instead.
+
+## Security notes
+
+- **Server certificate.** sevpn does not turn on SoftEther's verification of the server
+  certificate, which is off by default. Without it, someone who controls the network can pose as
+  the VPN server. With RADIUS / NT domain authentication they can then read your password. You can
+  turn it on with `vpncmd` (`AccountServerCertEnable`).
+- **Other local users.** Any user of the computer can list the connections and their status
+  (server, hub, user name, addresses). Passwords are stored by the SoftEther VPN Client and are
+  never shown.
 
 ## Development
 
