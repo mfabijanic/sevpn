@@ -1,0 +1,267 @@
+//! SoftEther VPN Client control through `vpncmd`.
+
+use std::collections::BTreeMap;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use sevpn_core::api::{ErrorCode, SevpnError};
+use sevpn_core::vpncmd;
+use tokio::process::Command;
+use tracing::{debug, info};
+
+const VPNCMD_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Error reported by vpncmd (exit code = SoftEther error code).
+#[derive(Debug, Clone)]
+pub struct VpnCmdError {
+    pub code: i32,
+    pub message: String,
+}
+
+impl From<VpnCmdError> for SevpnError {
+    fn from(e: VpnCmdError) -> Self {
+        SevpnError::new(ErrorCode::VpnClient, format!("{} (code {})", e.message, e.code))
+    }
+}
+
+/// SoftEther error: the account is not connected.
+pub const ERR_ACCOUNT_INACTIVE: i32 = 37;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccountRow {
+    pub name: String,
+    pub status: String,
+    pub nic: String,
+}
+
+#[derive(Clone)]
+pub struct VpnClient {
+    dir: PathBuf,
+    host: String,
+    state_dir: PathBuf,
+}
+
+impl VpnClient {
+    pub fn new(dir: PathBuf, host: String, state_dir: PathBuf) -> Self {
+        VpnClient { dir, host, state_dir }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    async fn run_args(&self, args: &[String]) -> Result<String, VpnCmdError> {
+        let mut cmd = Command::new(self.dir.join("vpncmd"));
+        cmd.arg(&self.host)
+            .arg("/CLIENT")
+            .arg("/CSV")
+            .args(args)
+            .current_dir(&self.dir)
+            .env("LANG", "C")
+            .kill_on_drop(true)
+            .stdin(std::process::Stdio::null());
+
+        let out = tokio::time::timeout(VPNCMD_TIMEOUT, cmd.output())
+            .await
+            .map_err(|_| VpnCmdError { code: -1, message: "vpncmd timed out".into() })?
+            .map_err(|e| VpnCmdError { code: -1, message: format!("vpncmd: {e}") })?;
+
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        if out.status.success() {
+            Ok(stdout)
+        } else {
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            let message = stdout
+                .lines()
+                .chain(stderr.lines())
+                .map(str::trim)
+                .rfind(|l| !l.is_empty() && !l.starts_with("Error occurred"))
+                .unwrap_or("vpncmd failed")
+                .to_string();
+            let code = out.status.code().unwrap_or(-1);
+            debug!("vpncmd {:?} failed: {code} {message}", args.first());
+            Err(VpnCmdError { code, message })
+        }
+    }
+
+    /// Run one vpncmd command (`/CMD <command> <args>`).
+    pub async fn cmd(&self, command: &str, args: &[&str]) -> Result<String, VpnCmdError> {
+        let mut all = vec!["/CMD".to_string(), command.to_string()];
+        all.extend(args.iter().map(|s| s.to_string()));
+        self.run_args(&all).await
+    }
+
+    /// Run commands from a private batch file (keeps secrets out of the process list).
+    async fn batch(&self, lines: &[String]) -> Result<String, VpnCmdError> {
+        let path = self.state_dir.join(format!("vpncmd-{}.in", std::process::id()));
+        let write = || -> std::io::Result<()> {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&path)?;
+            for l in lines {
+                writeln!(f, "{l}")?;
+            }
+            Ok(())
+        };
+        write().map_err(|e| VpnCmdError { code: -1, message: e.to_string() })?;
+        let res = self.run_args(&[format!("/IN:{}", path.display())]).await;
+        let _ = std::fs::remove_file(&path);
+        res
+    }
+
+    pub async fn is_running(&self) -> bool {
+        self.cmd("VersionGet", &[]).await.is_ok()
+    }
+
+    /// Start the SoftEther VPN Client service if it does not answer.
+    pub async fn ensure_running(&self) -> Result<(), SevpnError> {
+        if self.is_running().await {
+            return Ok(());
+        }
+        info!("Starting SoftEther VPN Client ({})", self.dir.display());
+        let status = Command::new(self.dir.join("vpnclient"))
+            .arg("start")
+            .current_dir(&self.dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .status()
+            .await
+            .map_err(|e| SevpnError::new(ErrorCode::VpnClient, e.to_string()))?;
+        if !status.success() {
+            return Err(SevpnError::new(ErrorCode::VpnClient, "vpnclient start failed"));
+        }
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if self.is_running().await {
+                return Ok(());
+            }
+        }
+        Err(SevpnError::new(ErrorCode::VpnClient, "vpnclient does not respond"))
+    }
+
+    pub async fn accounts(&self) -> Result<Vec<AccountRow>, VpnCmdError> {
+        let out = self.cmd("AccountList", &[]).await?;
+        Ok(vpncmd::parse_records(&out)
+            .into_iter()
+            .map(|r| AccountRow {
+                name: r.get("VPN Connection Setting Name").cloned().unwrap_or_default(),
+                status: r.get("Status").cloned().unwrap_or_default(),
+                nic: r.get("Virtual Network Adapter Name").cloned().unwrap_or_default(),
+            })
+            .collect())
+    }
+
+    pub async fn account_exists(&self, name: &str) -> Result<bool, VpnCmdError> {
+        Ok(self
+            .accounts()
+            .await?
+            .iter()
+            .any(|a| a.name.eq_ignore_ascii_case(name)))
+    }
+
+    pub async fn nics(&self) -> Result<Vec<String>, VpnCmdError> {
+        let out = self.cmd("NicList", &[]).await?;
+        Ok(vpncmd::parse_records(&out)
+            .into_iter()
+            .filter_map(|r| r.get("Virtual Network Adapter Name").cloned())
+            .collect())
+    }
+
+    pub async fn ensure_nic(&self, nic: &str) -> Result<(), VpnCmdError> {
+        if !self.nics().await?.iter().any(|n| n.eq_ignore_ascii_case(nic)) {
+            info!("Creating SoftEther virtual adapter {nic}");
+            self.cmd("NicCreate", &[nic]).await?;
+        }
+        Ok(())
+    }
+
+    /// Recreate the Linux tap device of a NIC (after it was removed by someone else).
+    pub async fn nic_reset(&self, nic: &str) -> Result<(), VpnCmdError> {
+        let _ = self.cmd("NicDisable", &[nic]).await;
+        self.cmd("NicEnable", &[nic]).await.map(|_| ())
+    }
+
+    /// Create the account or bring its settings in line with the configuration.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn sync_account(
+        &self,
+        name: &str,
+        server: &str,
+        port: u16,
+        hub: &str,
+        username: &str,
+        nic: &str,
+        retry_count: u32,
+        retry_interval: u32,
+    ) -> Result<(), VpnCmdError> {
+        let server_arg = format!("/SERVER:{server}:{port}");
+        let hub_arg = format!("/HUB:{hub}");
+        let user_arg = format!("/USERNAME:{username}");
+        let nic_arg = format!("/NICNAME:{nic}");
+
+        self.ensure_nic(nic).await?;
+
+        if self.account_exists(name).await? {
+            // Settings can only change while the account is offline.
+            if !self.is_connected_or_connecting(name).await {
+                self.cmd("AccountSet", &[name, &server_arg, &hub_arg]).await?;
+                self.cmd("AccountUsernameSet", &[name, &user_arg]).await?;
+                self.cmd("AccountNicSet", &[name, &nic_arg]).await?;
+            }
+        } else {
+            info!("Creating SoftEther account {name}");
+            self.cmd("AccountCreate", &[name, &server_arg, &hub_arg, &user_arg, &nic_arg])
+                .await?;
+        }
+        self.cmd(
+            "AccountRetrySet",
+            &[name, &format!("/NUM:{retry_count}"), &format!("/INTERVAL:{retry_interval}")],
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_password(&self, name: &str, password: &str, auth_type: &str) -> Result<(), VpnCmdError> {
+        self.batch(&[format!(
+            "AccountPasswordSet {} /PASSWORD:{} /TYPE:{auth_type}",
+            vpncmd::quote_arg(name),
+            vpncmd::quote_arg(password)
+        )])
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn import(&self, path: &Path) -> Result<(), VpnCmdError> {
+        self.cmd("AccountImport", &[&path.display().to_string()]).await.map(|_| ())
+    }
+
+    pub async fn delete_account(&self, name: &str) -> Result<(), VpnCmdError> {
+        self.cmd("AccountDelete", &[name]).await.map(|_| ())
+    }
+
+    pub async fn connect(&self, name: &str) -> Result<(), VpnCmdError> {
+        self.cmd("AccountConnect", &[name]).await.map(|_| ())
+    }
+
+    pub async fn disconnect(&self, name: &str) -> Result<(), VpnCmdError> {
+        match self.cmd("AccountDisconnect", &[name]).await {
+            Err(e) if e.code == ERR_ACCOUNT_INACTIVE => Ok(()),
+            r => r.map(|_| ()),
+        }
+    }
+
+    /// `AccountStatusGet` items; `Err` with code 37 when the account is offline.
+    pub async fn status(&self, name: &str) -> Result<BTreeMap<String, String>, VpnCmdError> {
+        let out = self.cmd("AccountStatusGet", &[name]).await?;
+        Ok(vpncmd::parse_items(&out))
+    }
+
+    async fn is_connected_or_connecting(&self, name: &str) -> bool {
+        self.status(name).await.is_ok()
+    }
+}

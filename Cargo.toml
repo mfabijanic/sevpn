@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = ["crates/sevpn-core", "crates/sevpnd", "crates/sevpnctl", "crates/sevpn-gui"]
+
+[workspace.package]
+version = "0.3.1"
+edition = "2024"
+license = "GPL-3.0-or-later"
+rust-version = "1.88"
+
+[workspace.dependencies]
+sevpn-core = { path = "crates/sevpn-core" }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "process", "time", "sync", "fs", "signal", "io-util"] }
+zbus = { version = "6.6", default-features = false, features = ["tokio"] }
+zbus_polkit = { version = "7.1", default-features = false, features = ["tokio"] }
+rtnetlink = "=1.0.0-rc1"
+nix = { version = "0.32", features = ["user", "signal", "process", "fs", "poll"] }
+sd-notify = "0.5"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-journald = "0.3"
+serde = { version = "1", features = ["derive"] }
+toml = "1.2"
+csv = "1.4"
+clap = { version = "4.6", features = ["derive"] }
+thiserror = "2"
+anyhow = "1"
+rust-i18n = "4.2"
+sys-locale = "0.3"
+directories = "6"
+gtk = { package = "gtk4", version = "0.11", features = ["v4_16"] }
+adw = { package = "libadwaita", version = "0.9", features = ["v1_6"] }
+relm4 = { version = "0.11", features = ["libadwaita", "macros"] }
+ksni = { version = "0.3", default-features = false, features = ["tokio"] }
+notify-rust = { version = "4.19", default-features = false, features = ["z"] }
+uuid = { version = "1", features = ["v4"] }
+futures-util = "0.3"
+serde_json = "1"
+rpassword = "7"

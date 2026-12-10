@@ -1,0 +1,17 @@
+[package]
+name = "sevpnctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sevpn-core.workspace = true
+tokio.workspace = true
+zbus = { workspace = true, features = ["proxy"] }
+clap.workspace = true
+rust-i18n.workspace = true
+futures-util.workspace = true
+rpassword.workspace = true
+serde_json.workspace = true
+nix.workspace = true

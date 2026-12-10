@@ -1,0 +1,27 @@
+[Unit]
+Description=SoftEther VPN client manager
+After=network.target dbus.service NetworkManager.service systemd-resolved.service
+Wants=network.target
+
+[Service]
+Type=notify
+BusName=net.sevpn.Manager1
+ExecStart=/usr/bin/sevpnd
+Restart=on-failure
+RestartSec=2
+# Connections are disconnected on stop; vpnclient started by sevpnd stops with it.
+TimeoutStopSec=30
+RuntimeDirectory=sevpn
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=restart
+ConfigurationDirectory=sevpn
+ConfigurationDirectoryMode=0700
+PrivateTmp=yes
+ProtectHome=read-only
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

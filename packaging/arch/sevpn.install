@@ -1,0 +1,15 @@
+post_install() {
+    systemctl daemon-reload 2>/dev/null || true
+    echo ':: sevpnd starts on demand (D-Bus activation).'
+    echo '   To restore connections at boot: systemctl enable --now sevpnd'
+    echo '   SoftEther VPN Client is required (e.g. AUR "softethervpn"), or set'
+    echo '   vpnclient_dir in /etc/sevpn/daemon.toml.'
+}
+
+post_upgrade() {
+    systemctl daemon-reload 2>/dev/null || true
+}
+
+pre_remove() {
+    systemctl disable --now sevpnd 2>/dev/null || true
+}

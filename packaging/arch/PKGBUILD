@@ -1,0 +1,52 @@
+# Arch Linux / Omarchy package built from this source tree:
+#   cd packaging/arch && makepkg -si
+# Maintainer: (set before publishing)
+
+pkgname=sevpn
+pkgver=0.3.1
+pkgrel=1
+pkgdesc='SoftEther VPN client manager: system service, CLI and GTK interface'
+arch=('x86_64' 'aarch64')
+license=('GPL-3.0-or-later')
+depends=('gtk4' 'libadwaita' 'dbus' 'polkit' 'gcc-libs' 'glibc')
+makedepends=('cargo')
+optdepends=(
+    'networkmanager: IP, routes and DNS of the VPN interface (recommended)'
+    'softethervpn: SoftEther VPN Client (vpnclient, vpncmd)'
+    'dhclient: DHCP without NetworkManager'
+    'nftables: kill switch'
+)
+install=sevpn.install
+options=('!lto' '!debug')
+source=()
+
+_tree() {
+    cd "$startdir/../.."
+}
+
+prepare() {
+    _tree
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+    _tree
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR="$srcdir/target"
+    cargo build --frozen --release --workspace
+}
+
+check() {
+    _tree
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR="$srcdir/target"
+    scripts/check-no-local-data.sh
+    cargo test --frozen --release --workspace
+}
+
+package() {
+    _tree
+    DESTDIR="$pkgdir" TARGET_DIR="$srcdir/target/release" scripts/install.sh
+    scripts/check-no-local-data.sh "$pkgdir"
+}

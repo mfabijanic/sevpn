@@ -1,0 +1,107 @@
+# sevpn – SoftEther VPN client manager for Linux
+
+- **sevpnd** – system service (D-Bus `net.sevpn.Manager1`). It controls the SoftEther
+  `vpnclient`, and NetworkManager configures IP, routes (including DHCP option 121) and DNS
+  on the `vpn_<nic>` interface. Without NetworkManager it falls back to dhclient with
+  systemd-resolved or resolv.conf.
+- **sevpnctl** – command line tool: `list`, `up`, `down`, `status`, `watch`, `diag`, `log`,
+  `import-vpn`, `import-legacy`, `password`.
+- **sevpn-gui** – GTK 4 / libadwaita window and tray icon (StatusNotifierItem).
+
+The interface language follows the system locale (English, Croatian), and it can be changed
+in Preferences.
+
+## Requirements
+
+- SoftEther VPN Client (`vpnclient`, `vpncmd`). It is detected in `/opt/softether/vpnclient`,
+  `/usr/libexec/softether/vpnclient`, `/usr/lib/softethervpn/vpnclient`, `PATH`, or the
+  directory set in `/etc/sevpn/daemon.toml`.
+- GTK ≥ 4.16 and libadwaita ≥ 1.6, polkit, D-Bus. NetworkManager is recommended.
+
+## Build and install
+
+```sh
+# Arch Linux / Omarchy
+cd packaging/arch && makepkg -si
+
+# Ubuntu 26.04 / Debian: built in an Ubuntu container (podman or docker)
+scripts/build-deb.sh && sudo apt install ./target/ubuntu/sevpn_*.deb
+
+# Fedora / openSUSE: built in a Fedora container
+scripts/build-rpm.sh && sudo dnf install ./target/fedora/sevpn-*.rpm
+
+# Without a package
+cargo build --release --workspace && sudo scripts/install.sh
+```
+
+`build-deb.sh` and `build-rpm.sh` build inside a container of the target distribution, so the
+binaries link against its libraries. Use `--local` to build on the current system instead
+(needs `cargo install cargo-deb` or `cargo-generate-rpm`).
+
+Connecting needs no administrator password for the active local user (polkit
+`net.sevpn.connect`). Editing, importing and setting passwords do (`net.sevpn.configure`).
+
+## Connections
+
+Connections are stored in `/etc/sevpn/connections/<name>.toml`. You can create them in the
+GUI, or import them from a `.vpn` file exported by the Windows SoftEther VPN Client Manager:
+
+```sh
+sevpnctl import-vpn my.vpn
+sevpnctl -c my password
+sevpnctl -c my up
+sevpnctl -c my diag
+```
+
+## Status bars
+
+`sevpnctl list --json` prints the connections as JSON. `sevpnctl monitor` prints the same list
+as one JSON line on start, on every state change, when the daemon comes or goes, and every 30
+seconds (`-n`). It ends when its reader closes. The Omarchy bar plugin `sevpn-omarchy` is built
+on this.
+
+## Local networks
+
+With all traffic through the VPN, networks behind your local router (other subnets at home)
+are not reachable. "Allow local network" in the connection editor sends them past the VPN:
+
+```toml
+allow_lan = true
+local_networks = ["192.0.2.10", "198.51.100.0/24"]
+```
+
+With the kill switch on, `allow_lan` also lets through the directly connected private network.
+Changes apply to an active connection within seconds. On another network the listed addresses
+go to that network's router, so switch it off where you do not need it.
+
+## IPv6
+
+- **IPv6 mode `auto` (default).** Like the Windows client, the VPN interface takes IPv6
+  (SLAAC/DHCPv6) when the virtual hub offers it. A VPN without IPv6 still connects.
+  `ipv6 = "disabled"` switches IPv6 off on the VPN interface.
+- **Routes and DNS servers.** `routes` and `dns_servers` accept IPv4 and IPv6. Host routes to
+  the VPN server are added for its A and AAAA records.
+- **IPv6 leak protection** (`block_ipv6_leak`, on by default). While the IPv4 default route goes
+  through the VPN, IPv6 traffic that would not go through the VPN is rejected (nftables
+  table `sevpn_v6leak_<name>`). IPv6 through the VPN itself is not affected.
+- **Without NetworkManager.** The kernel configures IPv6 from router advertisements. IPv6 DNS
+  servers announced in router advertisements (RDNSS) are not used; list them in
+  `dns_servers` instead.
+
+## Development
+
+```sh
+cargo run -p sevpnd -- --session --no-polkit --config dev/daemon.toml   # session bus
+SEVPN_BUS=session cargo run -p sevpnctl -- list
+SEVPN_BUS=session cargo run -p sevpn-gui
+```
+
+Tests that need a network namespace (netlink and nftables against the kernel, without root):
+
+```sh
+unshare -rn cargo test -p sevpnd -- --ignored netns
+```
+
+Put local test data (real connections, `.vpn` exports) only in `local/`, which is not
+committed. `scripts/check-no-local-data.sh` checks the sources and built packages against the
+strings listed in `local/forbidden-patterns.txt` and runs automatically during packaging.

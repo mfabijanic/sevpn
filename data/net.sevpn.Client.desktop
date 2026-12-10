@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=SoftEther VPN Client
+Name[hr]=SoftEther VPN klijent
+GenericName=VPN Client
+GenericName[hr]=VPN klijent
+Comment=Connect to SoftEther VPN servers
+Comment[hr]=Spajanje na SoftEther VPN servere
+Exec=sevpn-gui
+Icon=net.sevpn.Client
+Terminal=false
+Categories=Network;Security;
+Keywords=VPN;SoftEther;Network;
+StartupNotify=true
+StartupWMClass=net.sevpn.Client

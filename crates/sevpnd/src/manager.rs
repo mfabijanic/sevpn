@@ -1,0 +1,1232 @@
+//! Connection manager: configuration, connect/disconnect flow, monitoring.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use sevpn_core::api::{
+    ConnState, ConnectionSummary, ErrorCode, ErrorInfo, NetInfo, SessionInfo, SevpnError, Status,
+};
+use sevpn_core::config::{Connection, network_address, parse_cidr, valid_connection_name};
+use sevpn_core::{import, vpncmd};
+use tokio::task::AbortHandle;
+use tracing::{error, info, warn};
+use zbus::object_server::SignalEmitter;
+
+use crate::netlink::{Netlink, RouteInfo, TrackedRoute};
+use crate::nm::{NmBackend, NmState};
+use crate::script::{ScriptBackend, ScriptState};
+use crate::settings::{NetworkBackend, Settings};
+use crate::softether::{ERR_ACCOUNT_INACTIVE, VpnClient};
+use crate::nft::LocalNet;
+use crate::{killswitch, leak, service};
+
+pub enum Backend {
+    Nm(NmBackend),
+    Script(ScriptBackend),
+}
+
+/// What a connection changed on the system; persisted for crash recovery.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Persisted {
+    pub interface: String,
+    pub account: String,
+    pub server_ips: Vec<IpAddr>,
+    pub host_routes: Vec<TrackedRoute>,
+    pub nm: Option<NmState>,
+    pub script: Option<ScriptState>,
+    pub killswitch: bool,
+    /// IPv6 leak protection table loaded.
+    #[serde(default)]
+    pub ipv6_leak: bool,
+    /// Routes to local networks outside the VPN.
+    #[serde(default)]
+    pub local_routes: Vec<TrackedRoute>,
+    /// Local networks let through by the kill switch and the IPv6 leak protection.
+    #[serde(default)]
+    pub local_nets: Vec<LocalNet>,
+    pub connected_since: Option<u64>,
+}
+
+#[derive(Default)]
+struct Runtime {
+    state: ConnState,
+    error: Option<ErrorInfo>,
+    persisted: Persisted,
+    session: SessionInfo,
+    task: Option<AbortHandle>,
+}
+
+pub struct Manager {
+    pub settings: Settings,
+    vpn: Option<VpnClient>,
+    netlink: Netlink,
+    backend: Backend,
+    runtimes: Mutex<HashMap<String, Runtime>>,
+    locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    emitter: OnceLock<SignalEmitter<'static>>,
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
+}
+
+/// Addresses of local networks: RFC 1918 and IPv6 ULA (fc00::/7).
+fn is_private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private(),
+        IpAddr::V6(v6) => v6.is_unique_local(),
+    }
+}
+
+fn err(code: ErrorCode, param: impl Into<String>) -> SevpnError {
+    SevpnError::new(code, param)
+}
+
+impl Manager {
+    pub async fn new(settings: Settings, bus: zbus::Connection) -> anyhow::Result<Arc<Manager>> {
+        std::fs::create_dir_all(&settings.state_dir)?;
+        std::fs::create_dir_all(&settings.connections_dir)?;
+        set_mode(&settings.state_dir, 0o700);
+        set_mode(&settings.connections_dir, 0o700);
+
+        let vpn = settings.find_vpnclient_dir().filter(|dir| {
+            let ok = dir.join("vpnclient").is_file() && dir.join("vpncmd").is_file();
+            if !ok {
+                warn!("vpnclient/vpncmd not found in {}", dir.display());
+            }
+            ok
+        });
+        let vpn = vpn.map(|dir| {
+            info!("SoftEther VPN Client: {}", dir.display());
+            VpnClient::new(dir, settings.vpncmd_host.clone(), settings.state_dir.clone())
+        });
+        if vpn.is_none() {
+            warn!("SoftEther VPN Client (vpnclient + vpncmd) not found; set vpnclient_dir in daemon.toml");
+        }
+
+        let netlink = Netlink::new()?;
+        let nm = match settings.network_backend {
+            NetworkBackend::Script => None,
+            _ => NmBackend::detect(&bus, settings.nm_connection_type).await,
+        };
+        let backend = match (nm, settings.network_backend) {
+            (Some(nm), _) => Backend::Nm(nm),
+            (None, NetworkBackend::NetworkManager) => {
+                anyhow::bail!("network_backend = networkmanager, but NetworkManager is not running")
+            }
+            (None, _) => {
+                let dhclient = settings.find_dhcp_client();
+                info!(
+                    "Using built-in network backend (DHCP client: {})",
+                    dhclient.as_ref().map(|p| p.display().to_string()).unwrap_or("none".into())
+                );
+                Backend::Script(ScriptBackend {
+                    state_dir: settings.state_dir.clone(),
+                    dhclient,
+                    netlink: netlink.clone(),
+                    bus: bus.clone(),
+                })
+            }
+        };
+
+        Ok(Arc::new(Manager {
+            settings,
+            vpn,
+            netlink,
+            backend,
+            runtimes: Mutex::new(HashMap::new()),
+            locks: Mutex::new(HashMap::new()),
+            emitter: OnceLock::new(),
+        }))
+    }
+
+    pub fn set_emitter(&self, emitter: SignalEmitter<'static>) {
+        let _ = self.emitter.set(emitter);
+    }
+
+    fn vpn(&self) -> Result<&VpnClient, SevpnError> {
+        self.vpn
+            .as_ref()
+            .ok_or_else(|| err(ErrorCode::VpnClient, "vpnclient not found"))
+    }
+
+    // ------------------------------------------------------------------
+    // Configuration
+    // ------------------------------------------------------------------
+
+    fn config_path(&self, name: &str) -> PathBuf {
+        self.settings.connections_dir.join(format!("{name}.toml"))
+    }
+
+    fn state_path(&self, name: &str) -> PathBuf {
+        self.settings.state_dir.join(format!("{name}.json"))
+    }
+
+    fn check_name(name: &str) -> Result<(), SevpnError> {
+        if valid_connection_name(name) {
+            Ok(())
+        } else {
+            Err(err(ErrorCode::InvalidName, name))
+        }
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&self.settings.connections_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                (p.extension()? == "toml").then(|| p.file_stem()?.to_str().map(String::from))?
+            })
+            .filter(|n| valid_connection_name(n))
+            .collect();
+        names.sort();
+        names
+    }
+
+    pub fn load(&self, name: &str) -> Result<Connection, SevpnError> {
+        Self::check_name(name)?;
+        let text = std::fs::read_to_string(self.config_path(name))
+            .map_err(|_| err(ErrorCode::NotFound, name))?;
+        Ok(Connection::from_toml(&text)?)
+    }
+
+    pub fn load_text(&self, name: &str) -> Result<String, SevpnError> {
+        self.load(name)?;
+        std::fs::read_to_string(self.config_path(name)).map_err(|_| err(ErrorCode::NotFound, name))
+    }
+
+    pub fn save(&self, name: &str, conn: &Connection) -> Result<(), SevpnError> {
+        Self::check_name(name)?;
+        conn.validate()?;
+        // NIC names must be unique among connections.
+        for other in self.names() {
+            if other != name
+                && let Ok(o) = self.load(&other)
+                && o.nic.eq_ignore_ascii_case(&conn.nic)
+            {
+                return Err(err(ErrorCode::InvalidConfig, format!("nic ({other})")));
+            }
+        }
+        let path = self.config_path(name);
+        let tmp = path.with_extension("toml.tmp");
+        let write = || -> std::io::Result<()> {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(conn.to_toml().as_bytes())?;
+            std::fs::rename(&tmp, &path)
+        };
+        write().map_err(|e| err(ErrorCode::Failed, e.to_string()))?;
+        info!("Saved connection {name}");
+        Ok(())
+    }
+
+    pub fn save_text(&self, name: &str, text: &str) -> Result<(), SevpnError> {
+        let conn = Connection::from_toml(text)?;
+        self.save(name, &conn)
+    }
+
+    pub async fn delete(self: &Arc<Self>, name: &str) -> Result<(), SevpnError> {
+        let conn = self.load(name)?;
+        self.disconnect(name).await?;
+        if let Ok(vpn) = self.vpn()
+            && vpn.ensure_running().await.is_ok()
+        {
+            let _ = vpn.delete_account(conn.account_name(name)).await;
+        }
+        let _ = std::fs::remove_file(self.config_path(name));
+        self.runtimes.lock().unwrap().remove(name);
+        info!("Deleted connection {name}");
+        Ok(())
+    }
+
+    fn unique_name(&self, wanted: &str) -> Result<String, SevpnError> {
+        let base: String = wanted
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+            .collect::<String>()
+            .trim_matches('-')
+            .to_lowercase();
+        let base = if base.is_empty() { "vpn".to_string() } else { base };
+        Self::check_name(&base)?;
+        if !self.config_path(&base).exists() {
+            return Ok(base);
+        }
+        Err(err(ErrorCode::AlreadyExists, base))
+    }
+
+    fn unique_nic(&self, wanted: &str) -> String {
+        let used: Vec<String> = self
+            .names()
+            .iter()
+            .filter_map(|n| self.load(n).ok())
+            .map(|c| c.nic.to_lowercase())
+            .collect();
+        let base = import::sanitize_nic(wanted);
+        if !used.contains(&base) {
+            return base;
+        }
+        (2..100)
+            .map(|i| {
+                let suffix = i.to_string();
+                format!("{}{}", &base[..base.len().min(11 - suffix.len())], suffix)
+            })
+            .find(|n| !used.contains(n))
+            .unwrap_or(base)
+    }
+
+    /// Import a SoftEther `.vpn` file; all settings of the file are kept in the SoftEther account.
+    pub async fn import_vpn(&self, name: &str, contents: &str) -> Result<String, SevpnError> {
+        let parsed = import::parse_vpn_file(contents);
+        if parsed.hostname.is_empty() || parsed.hub.is_empty() {
+            return Err(err(ErrorCode::ImportFailed, "not a SoftEther .vpn file"));
+        }
+        let wanted = if name.is_empty() { &parsed.account_name } else { name };
+        let name = self.unique_name(wanted)?;
+        let nic = self.unique_nic(if parsed.device_name.is_empty() { &name } else { &parsed.device_name });
+
+        let vpn = self.vpn()?;
+        vpn.ensure_running().await?;
+        if vpn.account_exists(&name).await? {
+            return Err(err(ErrorCode::AlreadyExists, name));
+        }
+        vpn.ensure_nic(&nic).await?;
+
+        let path = self.settings.state_dir.join(format!("import-{}.vpn", std::process::id()));
+        let rewritten = import::rewrite_vpn_names(contents, &name, &nic);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, rewritten.as_bytes()))
+            .map_err(|e| err(ErrorCode::ImportFailed, e.to_string()))?;
+        let res = vpn.import(&path).await;
+        let _ = std::fs::remove_file(&path);
+        res.map_err(|e| err(ErrorCode::ImportFailed, e.message))?;
+
+        let mut conn = import::from_vpn_file(&parsed, &name);
+        conn.nic = nic;
+        if conn.username.is_empty() {
+            conn.username = "user".into();
+        }
+        self.save(&name, &conn)?;
+        info!("Imported {name} from .vpn file");
+        Ok(name)
+    }
+
+    pub fn import_legacy(&self, name: &str, contents: &str) -> Result<String, SevpnError> {
+        let mut conn = import::from_legacy(contents)?;
+        let wanted = if name.is_empty() { conn.account_name("vpn").to_string() } else { name.to_string() };
+        let name = self.unique_name(&wanted)?;
+        if conn.account.is_empty() {
+            conn.account = name.clone();
+        }
+        self.save(&name, &conn)?;
+        Ok(name)
+    }
+
+    async fn sync_account(&self, name: &str, conn: &Connection) -> Result<(), SevpnError> {
+        let vpn = self.vpn()?;
+        vpn.ensure_running().await?;
+        vpn.sync_account(
+            conn.account_name(name),
+            &conn.server,
+            conn.port,
+            &conn.hub,
+            &conn.username,
+            &conn.nic,
+            conn.retry_count,
+            conn.retry_interval,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_password(&self, name: &str, password: &str) -> Result<(), SevpnError> {
+        if password.contains(['"', '\n', '\r']) {
+            return Err(err(ErrorCode::InvalidPassword, ""));
+        }
+        let conn = self.load(name)?;
+        self.sync_account(name, &conn).await?;
+        self.vpn()?
+            .set_password(conn.account_name(name), password, conn.auth_type.as_vpncmd())
+            .await?;
+        info!("Password set for {name}");
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // State
+    // ------------------------------------------------------------------
+
+    fn lock_for(&self, name: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.locks
+            .lock()
+            .unwrap()
+            .entry(name.to_string())
+            .or_default()
+            .clone()
+    }
+
+    fn state_of(&self, name: &str) -> ConnState {
+        self.runtimes
+            .lock()
+            .unwrap()
+            .get(name)
+            .map(|r| r.state)
+            .unwrap_or_default()
+    }
+
+    async fn set_state(&self, name: &str, state: ConnState, error: Option<ErrorInfo>) {
+        let changed = {
+            let mut rt = self.runtimes.lock().unwrap();
+            let r = rt.entry(name.to_string()).or_default();
+            let changed = r.state != state || r.error != error;
+            r.state = state;
+            r.error = error.clone();
+            changed
+        };
+        if changed {
+            match &error {
+                Some(e) => warn!("{name}: {} ({:?}: {})", state.as_str(), e.code, e.param),
+                None => info!("{name}: {}", state.as_str()),
+            }
+            if let Some(em) = self.emitter.get() {
+                let (code, param) = error
+                    .map(|e| (e.code.as_str().to_string(), e.param))
+                    .unwrap_or_default();
+                let _ = service::Service::state_changed(em, name, state.as_str(), &code, &param).await;
+            }
+        }
+    }
+
+    fn with_persisted<R>(&self, name: &str, f: impl FnOnce(&mut Persisted) -> R) -> R {
+        let mut rt = self.runtimes.lock().unwrap();
+        let r = rt.entry(name.to_string()).or_default();
+        let res = f(&mut r.persisted);
+        let data = serde_json::to_vec_pretty(&r.persisted).unwrap_or_default();
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(self.state_path(name))
+            .and_then(|mut file| std::io::Write::write_all(&mut file, &data));
+        res
+    }
+
+    fn persisted(&self, name: &str) -> Persisted {
+        self.runtimes
+            .lock()
+            .unwrap()
+            .get(name)
+            .map(|r| r.persisted.clone())
+            .unwrap_or_default()
+    }
+
+    // ------------------------------------------------------------------
+    // Connect / disconnect
+    // ------------------------------------------------------------------
+
+    pub async fn connect(self: &Arc<Self>, name: &str) -> Result<(), SevpnError> {
+        let conn = self.load(name)?;
+        conn.validate()?;
+        let state = self.state_of(name);
+        if state.is_busy() {
+            return Err(err(ErrorCode::Busy, name));
+        }
+        if matches!(state, ConnState::Connected | ConnState::Reconnecting) {
+            return Ok(());
+        }
+        self.set_state(name, ConnState::Connecting, None).await;
+
+        let me = self.clone();
+        let name_owned = name.to_string();
+        let handle = tokio::spawn(async move {
+            let lock = me.lock_for(&name_owned);
+            let _guard = lock.lock().await;
+            match me.do_connect(&name_owned, &conn).await {
+                Ok(()) => {
+                    me.with_persisted(&name_owned, |p| p.connected_since = Some(now()));
+                    me.set_state(&name_owned, ConnState::Connected, None).await;
+                }
+                Err(e) => {
+                    let (code, param) = e.code();
+                    error!("{name_owned}: connect failed: {code:?} {param}");
+                    me.cleanup(&name_owned, &conn).await;
+                    me.set_state(&name_owned, ConnState::Failed, Some(ErrorInfo { code, param })).await;
+                }
+            }
+            if let Some(r) = me.runtimes.lock().unwrap().get_mut(&name_owned) {
+                r.task = None;
+            }
+        });
+        if let Some(r) = self.runtimes.lock().unwrap().get_mut(name) {
+            r.task = Some(handle.abort_handle());
+        }
+        Ok(())
+    }
+
+    async fn do_connect(&self, name: &str, conn: &Connection) -> Result<(), SevpnError> {
+        let account = conn.account_name(name).to_string();
+        let iface = conn.interface();
+        let vpn = self.vpn()?;
+
+        // 1. SoftEther account in line with the configuration.
+        self.sync_account(name, conn).await?;
+
+        // 2. VPN server addresses and host routes through the physical gateway.
+        // IPv4 and IPv6 (A and AAAA): vpnclient may use either.
+        let mut resolved: Vec<IpAddr> = Vec::new();
+        if let Ok(ip) = conn.server_ip.parse::<IpAddr>() {
+            resolved.push(ip);
+        }
+        if let Ok(addrs) = tokio::net::lookup_host((conn.server.as_str(), conn.port)).await {
+            for a in addrs {
+                let ip = a.ip().to_canonical();
+                if !resolved.contains(&ip) {
+                    resolved.push(ip);
+                }
+            }
+        }
+        if resolved.is_empty() {
+            return Err(err(ErrorCode::ServerResolve, &conn.server));
+        }
+
+        // Host routes through the current (physical) route of each address. An address
+        // family without a route (e.g. no IPv6 here) is skipped.
+        let mut host_routes = Vec::new();
+        let mut server_ips = Vec::new();
+        let mut last_problem = String::new();
+        for ip in &resolved {
+            match self.netlink.lookup(*ip).await {
+                Some(route) if route.oif.starts_with("vpn_") => {
+                    last_problem = format!("{ip} (via {})", route.oif);
+                    warn!("{name}: server address {last_problem}");
+                }
+                Some(route) => {
+                    info!(
+                        "{name}: server {ip} via {} dev {}",
+                        route.gateway.map(|g| g.to_string()).unwrap_or("-".into()),
+                        route.oif
+                    );
+                    server_ips.push(*ip);
+                    host_routes.push(TrackedRoute {
+                        dest: *ip,
+                        prefix: if ip.is_ipv4() { 32 } else { 128 },
+                        gateway: route.gateway,
+                        oif: route.oif,
+                        metric: None,
+                    });
+                }
+                None => {
+                    info!("{name}: no route to server address {ip}, skipped");
+                    if last_problem.is_empty() {
+                        last_problem = ip.to_string();
+                    }
+                }
+            }
+        }
+        if server_ips.is_empty() {
+            return Err(err(ErrorCode::NoServerRoute, last_problem));
+        }
+        self.with_persisted(name, |p| {
+            p.interface = iface.clone();
+            p.account = account.clone();
+            p.server_ips = server_ips.clone();
+        });
+        for r in host_routes {
+            self.netlink
+                .replace_route(&r)
+                .await
+                .map_err(|e| err(ErrorCode::Network, e.to_string()))?;
+            self.with_persisted(name, |p| p.host_routes.push(r));
+        }
+
+        // 3. Kill switch.
+        let local_nets = self.local_nets(conn).await;
+        self.with_persisted(name, |p| p.local_nets = local_nets.clone());
+        if conn.killswitch {
+            killswitch::enable(name, &iface, &server_ips, conn.port, &local_nets)
+                .await
+                .map_err(|e| err(ErrorCode::Network, e.to_string()))?;
+            self.with_persisted(name, |p| p.killswitch = true);
+        }
+
+        // 4. SoftEther session.
+        let established = |items: &std::collections::BTreeMap<String, String>| {
+            items.get("Session Status").map(|s| vpncmd::is_established(s)).unwrap_or(false)
+        };
+        let already = vpn.status(&account).await.map(|i| established(&i)).unwrap_or(false);
+        if !already {
+            info!("{name}: connecting account {account}");
+            vpn.connect(&account).await?;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(u64::from(conn.connect_timeout));
+        let mut last = String::new();
+        loop {
+            match vpn.status(&account).await {
+                Ok(items) => {
+                    last = items.get("Session Status").cloned().unwrap_or_default();
+                    if established(&items) {
+                        self.update_session(name, items);
+                        break;
+                    }
+                }
+                Err(e) if e.code == ERR_ACCOUNT_INACTIVE => {
+                    return Err(err(ErrorCode::SessionFailed, if last.is_empty() { e.message } else { last }));
+                }
+                Err(e) => return Err(e.into()),
+            }
+            if tokio::time::Instant::now() > deadline {
+                let _ = vpn.disconnect(&account).await;
+                return Err(err(ErrorCode::SessionTimeout, last));
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        info!("{name}: VPN session established");
+
+        // 5. The tap device must exist (it can be removed by other tools).
+        if !self.wait_link(&iface, 5).await {
+            warn!("{name}: {iface} missing, re-enabling the virtual adapter");
+            vpn.nic_reset(&conn.nic).await?;
+            if !self.wait_link(&iface, 10).await {
+                return Err(err(ErrorCode::Network, format!("{iface} does not exist")));
+            }
+        }
+
+        // 6. IP configuration.
+        self.set_state(name, ConnState::Configuring, None).await;
+        self.backend_up(name, conn, &iface).await?;
+
+        // 7. Local networks outside the VPN, IPv6 leak protection.
+        self.update_local_access(name, conn, &iface).await;
+        self.update_leak_protection(name, conn, &iface).await;
+        Ok(())
+    }
+
+    /// Local networks allowed outside the VPN, with the physical interface of each: the
+    /// configured ones and the directly connected private ones.
+    async fn local_nets(&self, conn: &Connection) -> Vec<LocalNet> {
+        let mut nets: Vec<LocalNet> = Vec::new();
+        if !conn.allow_lan {
+            return nets;
+        }
+        for ipv6 in [false, true] {
+            let Some(phys) = self.netlink.physical_default(ipv6).await else { continue };
+            for addr in self.netlink.addresses(&phys.oif).await {
+                if let Some((ip, prefix)) = parse_cidr(&addr)
+                    && is_private(ip)
+                {
+                    nets.push(LocalNet { iface: phys.oif.clone(), dest: network_address(ip, prefix), prefix });
+                }
+            }
+        }
+        for (dest, prefix) in conn.bypass_networks() {
+            // On another local interface, or behind the local router.
+            let iface = match self.netlink.lookup(dest).await {
+                Some(r) if !r.oif.starts_with("vpn_") => Some(r.oif),
+                _ => self.netlink.physical_default(dest.is_ipv6()).await.map(|r| r.oif),
+            };
+            if let Some(iface) = iface {
+                nets.push(LocalNet { iface, dest, prefix });
+            }
+        }
+        let mut unique: Vec<LocalNet> = Vec::new();
+        for n in nets {
+            if !unique.contains(&n) {
+                unique.push(n);
+            }
+        }
+        unique
+    }
+
+    /// Routes and firewall exceptions for local networks; called after configuration and
+    /// by the monitor, so it follows configuration changes and changes of the local network.
+    async fn update_local_access(&self, name: &str, conn: &Connection, iface: &str) {
+        let wanted = conn.bypass_networks();
+
+        // Routes that are no longer wanted.
+        let old = self.persisted(name).local_routes;
+        let (mut tracked, unwanted): (Vec<_>, Vec<_>) =
+            old.iter().cloned().partition(|r| wanted.contains(&(r.dest, r.prefix)));
+        for r in &unwanted {
+            self.netlink.delete_route(r).await;
+            info!("{name}: local route {r} removed");
+        }
+
+        for (dest, prefix) in wanted {
+            let mut current = self.netlink.lookup(dest).await;
+            let phys = self.netlink.physical_default(dest.is_ipv6()).await;
+            let ours = tracked.iter().position(|r| (r.dest, r.prefix) == (dest, prefix));
+            let previous = ours.map(|i| tracked[i].clone());
+            if let Some(i) = ours {
+                let route = RouteInfo { gateway: tracked[i].gateway, oif: tracked[i].oif.clone() };
+                if current.as_ref() == Some(&route) && phys.as_ref() == Some(&route) {
+                    continue;
+                }
+                // The local network changed (e.g. another Wi-Fi): start over.
+                self.netlink.delete_route(&tracked.remove(i)).await;
+                current = self.netlink.lookup(dest).await;
+            }
+            // Directly connected networks and the user's own routes need nothing.
+            if !current.is_some_and(|r| r.oif.starts_with("vpn_")) {
+                continue;
+            }
+            let Some(phys) = phys else { continue };
+            let route = TrackedRoute { dest, prefix, gateway: phys.gateway, oif: phys.oif, metric: None };
+            match self.netlink.replace_route(&route).await {
+                Ok(()) => {
+                    if previous.as_ref() != Some(&route) {
+                        info!("{name}: local route {route}");
+                    }
+                    tracked.push(route);
+                }
+                Err(e) => warn!("{name}: local route {route}: {e}"),
+            }
+        }
+        if tracked != old {
+            self.with_persisted(name, |p| p.local_routes = tracked);
+        }
+
+        // Firewall exceptions.
+        let nets = self.local_nets(conn).await;
+        let p = self.persisted(name);
+        if nets == p.local_nets {
+            return;
+        }
+        let mut result = Ok(());
+        if p.killswitch {
+            result = killswitch::enable(name, iface, &p.server_ips, conn.port, &nets).await;
+        }
+        if result.is_ok() && p.ipv6_leak {
+            result = leak::enable(name, iface, &p.server_ips, &nets).await;
+        }
+        match result {
+            Ok(()) => self.with_persisted(name, |p| p.local_nets = nets),
+            // Not stored: tried again by the monitor.
+            Err(e) => warn!("{name}: local networks: {e}"),
+        }
+    }
+
+    /// Block IPv6 outside the VPN while the IPv4 default route goes through the VPN
+    /// ("all traffic through the VPN"); called after configuration and by the monitor.
+    async fn update_leak_protection(&self, name: &str, conn: &Connection, iface: &str) {
+        let p = self.persisted(name);
+        let full_tunnel = self
+            .netlink
+            .lookup(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)))
+            .await
+            .is_some_and(|r| r.oif == iface);
+        let want = conn.block_ipv6_leak && full_tunnel;
+        if want == p.ipv6_leak {
+            return;
+        }
+        if want {
+            match leak::enable(name, iface, &p.server_ips, &p.local_nets).await {
+                Ok(()) => {
+                    info!("{name}: IPv6 outside the VPN blocked");
+                    self.with_persisted(name, |p| p.ipv6_leak = true);
+                }
+                Err(e) => warn!("{name}: IPv6 leak protection: {e}"),
+            }
+        } else {
+            leak::disable(name).await;
+            info!("{name}: IPv6 leak protection removed");
+            self.with_persisted(name, |p| p.ipv6_leak = false);
+        }
+    }
+
+    async fn wait_link(&self, iface: &str, seconds: u32) -> bool {
+        for _ in 0..seconds * 4 {
+            if self.netlink.link_exists(iface).await {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        false
+    }
+
+    async fn backend_up(&self, name: &str, conn: &Connection, iface: &str) -> Result<(), SevpnError> {
+        match &self.backend {
+            Backend::Nm(nm) => {
+                let st = nm.up(name, conn, iface).await?;
+                self.with_persisted(name, |p| p.nm = Some(st));
+            }
+            Backend::Script(sb) => {
+                let st = sb.up(conn, iface).await?;
+                self.with_persisted(name, |p| p.script = Some(st));
+            }
+        }
+        Ok(())
+    }
+
+    async fn backend_down(&self, name: &str, iface: &str) {
+        let p = self.persisted(name);
+        match &self.backend {
+            Backend::Nm(nm) => nm.down(iface, p.nm.as_ref()).await,
+            Backend::Script(sb) => {
+                let mut st = p.script.clone().unwrap_or_default();
+                let others = self
+                    .runtimes
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(n, r)| n != name && r.persisted.script.is_some());
+                sb.down(iface, &mut st, !others).await;
+            }
+        }
+        self.with_persisted(name, |p| {
+            p.nm = None;
+            p.script = None;
+        });
+    }
+
+    async fn backend_is_up(&self, name: &str, conn: &Connection, iface: &str) -> bool {
+        match &self.backend {
+            Backend::Nm(nm) => nm.is_up(iface).await,
+            Backend::Script(sb) => {
+                let Some(mut st) = self.persisted(name).script else { return false };
+                let ok = match sb.refresh(conn, iface, &mut st).await {
+                    Ok(_) => !self.netlink.addresses(iface).await.is_empty(),
+                    Err(_) => false,
+                };
+                self.with_persisted(name, |p| p.script = Some(st));
+                ok
+            }
+        }
+    }
+
+    async fn backend_info(&self, name: &str, iface: &str) -> NetInfo {
+        match &self.backend {
+            Backend::Nm(nm) => nm.info(iface).await,
+            Backend::Script(sb) => sb.info(iface, &self.persisted(name).script.unwrap_or_default()).await,
+        }
+    }
+
+    /// Undo everything a (partial) connection changed.
+    async fn cleanup(&self, name: &str, conn: &Connection) {
+        let p = self.persisted(name);
+        let iface = if p.interface.is_empty() { conn.interface() } else { p.interface.clone() };
+        let account = if p.account.is_empty() { conn.account_name(name).to_string() } else { p.account.clone() };
+
+        self.backend_down(name, &iface).await;
+        if let Ok(vpn) = self.vpn()
+            && vpn.is_running().await
+        {
+            let _ = vpn.disconnect(&account).await;
+        }
+        for r in &p.host_routes {
+            self.netlink.delete_route(r).await;
+        }
+        for r in &p.local_routes {
+            self.netlink.delete_route(r).await;
+        }
+        if p.killswitch || conn.killswitch {
+            killswitch::disable(name).await;
+        }
+        if p.ipv6_leak || conn.block_ipv6_leak {
+            leak::disable(name).await;
+        }
+        if let Some(r) = self.runtimes.lock().unwrap().get_mut(name) {
+            r.persisted = Persisted::default();
+            r.session = SessionInfo::default();
+        }
+        let _ = std::fs::remove_file(self.state_path(name));
+    }
+
+    pub async fn disconnect(self: &Arc<Self>, name: &str) -> Result<(), SevpnError> {
+        let conn = self.load(name)?;
+        // Abort a connect in progress.
+        let task = self.runtimes.lock().unwrap().get_mut(name).and_then(|r| r.task.take());
+        if let Some(t) = task {
+            t.abort();
+        }
+        let lock = self.lock_for(name);
+        let _guard = lock.lock().await;
+        if self.state_of(name) == ConnState::Disconnected && !self.state_path(name).exists() {
+            return Ok(());
+        }
+        self.set_state(name, ConnState::Disconnecting, None).await;
+        self.cleanup(name, &conn).await;
+        self.set_state(name, ConnState::Disconnected, None).await;
+        Ok(())
+    }
+
+    fn update_session(&self, name: &str, items: std::collections::BTreeMap<String, String>) {
+        if let Some(r) = self.runtimes.lock().unwrap().get_mut(name) {
+            r.session = vpncmd::session_info(items);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Queries
+    // ------------------------------------------------------------------
+
+    pub fn list(&self) -> Vec<ConnectionSummary> {
+        let rt = self.runtimes.lock().unwrap();
+        self.names()
+            .into_iter()
+            .filter_map(|name| {
+                let conn = self.load(&name).ok()?;
+                let r = rt.get(&name);
+                Some(ConnectionSummary {
+                    server: conn.server.clone(),
+                    port: conn.port,
+                    hub: conn.hub.clone(),
+                    username: conn.username.clone(),
+                    interface: conn.interface(),
+                    state: r.map(|r| r.state).unwrap_or_default(),
+                    error: r.and_then(|r| r.error.clone()),
+                    name,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn status(&self, name: &str) -> Result<Status, SevpnError> {
+        let conn = self.load(name)?;
+        let iface = conn.interface();
+        let (state, error, session, p) = {
+            let rt = self.runtimes.lock().unwrap();
+            match rt.get(name) {
+                Some(r) => (r.state, r.error.clone(), r.session.clone(), r.persisted.clone()),
+                None => Default::default(),
+            }
+        };
+        let net = if state.is_active() {
+            self.backend_info(name, &iface).await
+        } else {
+            NetInfo::default()
+        };
+        Ok(Status {
+            name: name.to_string(),
+            state,
+            error,
+            interface: iface,
+            connected_since: p.connected_since,
+            session,
+            net,
+            killswitch: p.killswitch,
+            ipv6_leak_blocked: p.ipv6_leak,
+        })
+    }
+
+    pub async fn log(&self, name: &str, lines: u32) -> Result<String, SevpnError> {
+        self.load(name)?;
+        let lines = lines.clamp(10, 2000).to_string();
+        let out = tokio::process::Command::new("journalctl")
+            .args(["-u", "sevpnd.service", "-n", &lines, "--no-pager", "-o", "short-iso"])
+            .output()
+            .await
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        let mut text = out
+            .lines()
+            .filter(|l| l.contains(&format!("{name}:")) || l.contains(&format!(" {name} ")) || !l.contains(": "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Ok(vpn) = self.vpn() {
+            let dir = vpn.dir().join("client_log");
+            let latest = std::fs::read_dir(&dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|e| e == "log"))
+                .max();
+            if let Some(path) = latest
+                && let Ok(log) = std::fs::read_to_string(&path)
+            {
+                let tail: Vec<&str> = log.lines().rev().take(40).collect();
+                text.push_str(&format!("\n\n== {} ==\n", path.display()));
+                text.push_str(&tail.into_iter().rev().collect::<Vec<_>>().join("\n"));
+            }
+        }
+        Ok(text)
+    }
+
+    pub async fn diagnose(&self, name: &str) -> Result<String, SevpnError> {
+        use std::fmt::Write;
+        let conn = self.load(name)?;
+        let st = self.status(name).await?;
+        let p = self.persisted(name);
+        let iface = conn.interface();
+        let mut o = String::new();
+
+        let _ = writeln!(o, "== Connection {name} ==");
+        let _ = writeln!(o, "state: {}", st.state.as_str());
+        if let Some(e) = &st.error {
+            let _ = writeln!(o, "error: {} {}", e.code.as_str(), e.param);
+        }
+        let _ = writeln!(o, "server: {}:{} hub {} (account {})", conn.server, conn.port, conn.hub, conn.account_name(name));
+        let _ = writeln!(o, "interface: {iface}, route mode: {:?}, kill switch: {}", conn.route_mode, conn.killswitch);
+        let _ = writeln!(
+            o,
+            "ipv6: {:?}, block ipv6 leak: {} (active: {}{})",
+            conn.ipv6,
+            conn.block_ipv6_leak,
+            p.ipv6_leak,
+            if leak::active(name).await { ", nft table present" } else { "" }
+        );
+        let _ = writeln!(
+            o,
+            "backend: {}",
+            match self.backend {
+                Backend::Nm(_) => "NetworkManager",
+                Backend::Script(_) => "built-in (dhclient)",
+            }
+        );
+        let _ = writeln!(o, "vpnclient: {}", self.vpn.as_ref().map(|v| v.dir().display().to_string()).unwrap_or("not found".into()));
+
+        let _ = writeln!(o, "\n== SoftEther session ==");
+        match self.vpn() {
+            Ok(vpn) => match vpn.status(conn.account_name(name)).await {
+                Ok(items) => {
+                    for (k, v) in items {
+                        let _ = writeln!(o, "{k}: {v}");
+                    }
+                }
+                Err(e) => {
+                    let _ = writeln!(o, "not connected ({}: {})", e.code, e.message);
+                }
+            },
+            Err(_) => {
+                let _ = writeln!(o, "vpnclient not found");
+            }
+        }
+
+        if st.net.backend.is_empty() {
+            let _ = writeln!(o, "\n== Network ==");
+        } else {
+            let _ = writeln!(o, "\n== Network ({}) ==", st.net.backend);
+        }
+        let _ = writeln!(o, "link {iface}: {}", if self.netlink.link_exists(&iface).await { "present" } else { "missing" });
+        let _ = writeln!(o, "addresses: {}", self.netlink.addresses(&iface).await.join(", "));
+        let _ = writeln!(o, "gateway: {}", st.net.gateway);
+        let _ = writeln!(o, "dns: {}", st.net.dns.join(", "));
+        let _ = writeln!(o, "search: {}", st.net.search.join(", "));
+        let _ = writeln!(o, "routes via {iface}:");
+        for r in self.netlink.routes_via(&iface).await {
+            let _ = writeln!(o, "  {r}");
+        }
+        let _ = writeln!(o, "ipv6 internet via {iface}: {}", if self.netlink.ipv6_default_via(&iface).await { "yes" } else { "no" });
+        let _ = writeln!(o, "ipv6 router: {}", self.netlink.ipv6_router(&iface).await.map(|r| r.to_string()).unwrap_or("-".into()));
+        for key in ["disable_ipv6", "accept_ra", "autoconf"] {
+            let v = std::fs::read_to_string(format!("/proc/sys/net/ipv6/conf/{iface}/{key}")).unwrap_or_default();
+            let _ = writeln!(o, "sysctl {key}: {}", if v.trim().is_empty() { "-" } else { v.trim() });
+        }
+        let _ = writeln!(o, "host routes to the VPN server:");
+        for r in &p.host_routes {
+            let _ = writeln!(o, "  {r}");
+        }
+
+        let _ = writeln!(o, "local networks outside the VPN: {}", if conn.allow_lan { "allowed" } else { "no" });
+        for r in &p.local_routes {
+            let _ = writeln!(o, "  {r}");
+        }
+
+        let _ = writeln!(o, "\n== Route lookups ==");
+        let mut targets: Vec<String> = st.net.dns.clone();
+        targets.extend(conn.dns_servers.iter().cloned());
+        targets.extend(p.server_ips.iter().map(|i| i.to_string()));
+        targets.extend(conn.bypass_networks().iter().map(|(ip, _)| ip.to_string()));
+        targets.push("1.1.1.1".into());
+        targets.push("2001:4860:4860::8888".into());
+        targets.dedup();
+        for t in targets {
+            if let Ok(ip) = t.parse::<IpAddr>() {
+                let r = self.netlink.lookup(ip).await;
+                let _ = writeln!(
+                    o,
+                    "{ip:<24} -> {}",
+                    r.map(|r| format!(
+                        "dev {}{}",
+                        r.oif,
+                        r.gateway.map(|g| format!(" via {g}")).unwrap_or_default()
+                    ))
+                    .unwrap_or("no route".into())
+                );
+            }
+        }
+
+        let _ = writeln!(o, "\n== DNS ==");
+        let resolv = std::fs::read_link("/etc/resolv.conf")
+            .map(|t| format!("symlink -> {}", t.display()))
+            .unwrap_or_else(|_| "regular file".into());
+        let _ = writeln!(o, "/etc/resolv.conf: {resolv}");
+        if let Ok(text) = std::fs::read_to_string("/etc/resolv.conf") {
+            for l in text.lines().filter(|l| l.starts_with("nameserver") || l.starts_with("search")) {
+                let _ = writeln!(o, "  {l}");
+            }
+        }
+        for d in &st.net.search {
+            let d = d.trim_start_matches('~');
+            if d.is_empty() || d == "." {
+                continue;
+            }
+            let res = tokio::net::lookup_host((d, 0)).await.map(|a| a.count()).unwrap_or(0);
+            let _ = writeln!(o, "resolve {d}: {}", if res > 0 { "ok" } else { "failed" });
+        }
+        Ok(o)
+    }
+
+    // ------------------------------------------------------------------
+    // Background work
+    // ------------------------------------------------------------------
+
+    /// Take over or clean up connections left from a previous daemon run.
+    pub async fn recover(self: &Arc<Self>) {
+        for name in self.names() {
+            let path = self.state_path(&name);
+            let Ok(data) = std::fs::read(&path) else { continue };
+            let Ok(p) = serde_json::from_slice::<Persisted>(&data) else {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            };
+            let Ok(conn) = self.load(&name) else { continue };
+            self.runtimes.lock().unwrap().entry(name.clone()).or_default().persisted = p.clone();
+
+            let established = match self.vpn() {
+                Ok(vpn) => vpn
+                    .status(&p.account)
+                    .await
+                    .ok()
+                    .and_then(|i| i.get("Session Status").map(|s| vpncmd::is_established(s)))
+                    .unwrap_or(false),
+                Err(_) => false,
+            };
+            if established && self.backend_is_up(&name, &conn, &p.interface).await {
+                info!("{name}: still connected, taking over");
+                self.set_state(&name, ConnState::Connected, None).await;
+            } else {
+                info!("{name}: cleaning up after previous run");
+                self.cleanup(&name, &conn).await;
+            }
+        }
+    }
+
+    pub async fn monitor(self: Arc<Self>) {
+        let interval = Duration::from_secs(self.settings.monitor_interval.max(1));
+        loop {
+            tokio::time::sleep(interval).await;
+            let active: Vec<(String, ConnState)> = self
+                .runtimes
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, r)| matches!(r.state, ConnState::Connected | ConnState::Reconnecting))
+                .map(|(n, r)| (n.clone(), r.state))
+                .collect();
+            for (name, state) in active {
+                self.check(&name, state).await;
+            }
+        }
+    }
+
+    async fn check(self: &Arc<Self>, name: &str, state: ConnState) {
+        let lock = self.lock_for(name);
+        let Ok(_guard) = lock.try_lock() else { return };
+        let Ok(conn) = self.load(name) else { return };
+        let Ok(vpn) = self.vpn() else { return };
+        let account = conn.account_name(name).to_string();
+        let iface = conn.interface();
+
+        match vpn.status(&account).await {
+            Ok(items) => {
+                let status = items.get("Session Status").cloned().unwrap_or_default();
+                let established = vpncmd::is_established(&status);
+                self.update_session(name, items);
+                if !established {
+                    if state != ConnState::Reconnecting {
+                        self.set_state(name, ConnState::Reconnecting, None).await;
+                    }
+                    return;
+                }
+                if !self.backend_is_up(name, &conn, &iface).await {
+                    info!("{name}: re-applying network configuration");
+                    if !self.netlink.link_exists(&iface).await {
+                        let _ = vpn.nic_reset(&conn.nic).await;
+                        self.wait_link(&iface, 10).await;
+                    }
+                    if let Err(e) = self.backend_up(name, &conn, &iface).await {
+                        let (code, param) = e.code();
+                        warn!("{name}: {code:?} {param}");
+                        self.set_state(name, ConnState::Reconnecting, Some(ErrorInfo { code, param })).await;
+                        return;
+                    }
+                }
+                self.update_local_access(name, &conn, &iface).await;
+                self.update_leak_protection(name, &conn, &iface).await;
+                if state != ConnState::Connected {
+                    self.set_state(name, ConnState::Connected, None).await;
+                }
+            }
+            Err(e) if e.code == ERR_ACCOUNT_INACTIVE => {
+                // SoftEther gave up retrying.
+                let last = self
+                    .runtimes
+                    .lock()
+                    .unwrap()
+                    .get(name)
+                    .map(|r| r.session.status.clone())
+                    .unwrap_or_default();
+                self.cleanup(name, &conn).await;
+                self.set_state(
+                    name,
+                    ConnState::Failed,
+                    Some(ErrorInfo { code: ErrorCode::SessionFailed, param: last }),
+                )
+                .await;
+            }
+            Err(e) => {
+                warn!("{name}: vpncmd: {} ({})", e.message, e.code);
+                if !vpn.is_running().await {
+                    self.cleanup(name, &conn).await;
+                    self.set_state(
+                        name,
+                        ConnState::Failed,
+                        Some(ErrorInfo { code: ErrorCode::VpnClient, param: e.message }),
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
+    /// Disconnect everything (daemon shutdown).
+    pub async fn shutdown(self: &Arc<Self>) {
+        let active: Vec<String> = self
+            .runtimes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, r)| r.state.is_active())
+            .map(|(n, _)| n.clone())
+            .collect();
+        for name in active {
+            let _ = self.disconnect(&name).await;
+        }
+    }
+}
+
+fn set_mode(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+}

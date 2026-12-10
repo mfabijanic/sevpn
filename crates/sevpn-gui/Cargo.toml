@@ -1,0 +1,97 @@
+[package]
+name = "sevpn-gui"
+description = "SoftEther VPN client manager"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sevpn-core.workspace = true
+tokio.workspace = true
+zbus = { workspace = true, features = ["proxy"] }
+gtk.workspace = true
+adw.workspace = true
+relm4.workspace = true
+ksni.workspace = true
+notify-rust.workspace = true
+rust-i18n.workspace = true
+directories.workspace = true
+serde.workspace = true
+toml.workspace = true
+futures-util.workspace = true
+serde_json.workspace = true
+
+# Ubuntu/Debian package with all three programs: scripts/build-deb.sh
+[package.metadata.deb]
+name = "sevpn"
+maintainer = "sevpn maintainers <maintainers@example.invalid>"
+copyright = "sevpn contributors"
+license-file = ["../../LICENSE", "0"]
+extended-description = """\
+System service (sevpnd), command line tool (sevpnctl) and GTK interface \
+(sevpn-gui) for SoftEther VPN connections. IP addresses, routes and DNS of \
+the VPN interface are configured by NetworkManager."""
+section = "net"
+priority = "optional"
+depends = "libc6, libgtk-4-1 (>= 4.16), libadwaita-1-0 (>= 1.6), dbus, polkitd"
+recommends = "network-manager, nftables"
+suggests = "softether-vpnclient, isc-dhcp-client"
+maintainer-scripts = "../../packaging/debian/"
+systemd-units = { unit-scripts = "../../data/systemd", unit-name = "sevpnd", enable = false, start = false, restart-after-upgrade = false, stop-on-upgrade = false }
+assets = [
+    ["target/release/sevpnd", "usr/bin/", "755"],
+    ["target/release/sevpnctl", "usr/bin/", "755"],
+    ["target/release/sevpn-gui", "usr/bin/", "755"],
+    ["../../data/dbus/net.sevpn.Manager1.conf", "usr/share/dbus-1/system.d/", "644"],
+    ["../../data/dbus/net.sevpn.Manager1.service", "usr/share/dbus-1/system-services/", "644"],
+    ["../../data/polkit/net.sevpn.policy", "usr/share/polkit-1/actions/", "644"],
+    ["../../data/net.sevpn.Client.desktop", "usr/share/applications/", "644"],
+    ["../../data/icons/hicolor/scalable/apps/*.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    ["../../data/daemon.toml.example", "usr/share/doc/sevpn/", "644"],
+]
+
+# Fedora / openSUSE package with all three programs: scripts/build-rpm.sh
+[package.metadata.generate-rpm]
+name = "sevpn"
+summary = "SoftEther VPN client manager"
+description = """\
+System service (sevpnd), command line tool (sevpnctl) and GTK interface \
+(sevpn-gui) for SoftEther VPN connections. IP addresses, routes and DNS of \
+the VPN interface are configured by NetworkManager."""
+license = "GPL-3.0-or-later"
+post_install_script = """
+systemctl daemon-reload >/dev/null 2>&1 || :
+busctl call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig >/dev/null 2>&1 || :
+"""
+pre_uninstall_script = """
+if [ "$1" -eq 0 ]; then
+    systemctl disable --now sevpnd.service >/dev/null 2>&1 || :
+fi
+"""
+post_uninstall_script = """
+systemctl daemon-reload >/dev/null 2>&1 || :
+"""
+assets = [
+    { source = "target/release/sevpnd", dest = "/usr/bin/sevpnd", mode = "755" },
+    { source = "target/release/sevpnctl", dest = "/usr/bin/sevpnctl", mode = "755" },
+    { source = "target/release/sevpn-gui", dest = "/usr/bin/sevpn-gui", mode = "755" },
+    { source = "../../data/systemd/sevpnd.service", dest = "/usr/lib/systemd/system/sevpnd.service", mode = "644" },
+    { source = "../../data/dbus/net.sevpn.Manager1.conf", dest = "/usr/share/dbus-1/system.d/net.sevpn.Manager1.conf", mode = "644" },
+    { source = "../../data/dbus/net.sevpn.Manager1.service", dest = "/usr/share/dbus-1/system-services/net.sevpn.Manager1.service", mode = "644" },
+    { source = "../../data/polkit/net.sevpn.policy", dest = "/usr/share/polkit-1/actions/net.sevpn.policy", mode = "644" },
+    { source = "../../data/net.sevpn.Client.desktop", dest = "/usr/share/applications/net.sevpn.Client.desktop", mode = "644" },
+    { source = "../../data/icons/hicolor/scalable/apps/*.svg", dest = "/usr/share/icons/hicolor/scalable/apps/", mode = "644" },
+    { source = "../../data/daemon.toml.example", dest = "/usr/share/doc/sevpn/daemon.toml.example", mode = "644", doc = true },
+    { source = "../../LICENSE", dest = "/usr/share/licenses/sevpn/LICENSE", mode = "644", doc = true },
+]
+
+[package.metadata.generate-rpm.requires]
+gtk4 = ">= 4.16"
+libadwaita = ">= 1.6"
+dbus = "*"
+polkit = "*"
+
+[package.metadata.generate-rpm.recommends]
+NetworkManager = "*"
+nftables = "*"

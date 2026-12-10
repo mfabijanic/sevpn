@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>sevpn</vendor>
+  <icon_name>net.sevpn.Client</icon_name>
+
+  <action id="net.sevpn.connect">
+    <description>Connect and disconnect SoftEther VPN connections</description>
+    <description xml:lang="hr">Spajanje i odspajanje SoftEther VPN veza</description>
+    <message>Authentication is required to connect a VPN</message>
+    <message xml:lang="hr">Za spajanje VPN-a potrebna je autentikacija</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+
+  <action id="net.sevpn.configure">
+    <description>Configure SoftEther VPN connections</description>
+    <description xml:lang="hr">Konfiguriranje SoftEther VPN veza</description>
+    <message>Authentication is required to change VPN connections</message>
+    <message xml:lang="hr">Za promjenu VPN veza potrebna je autentikacija</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

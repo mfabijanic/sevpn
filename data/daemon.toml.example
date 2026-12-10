@@ -1,0 +1,19 @@
+# /etc/sevpn/daemon.toml - all settings are optional.
+
+# Directory with vpnclient and vpncmd (autodetected: /opt/softether/vpnclient,
+# /opt/vpnclient, /usr/local/vpnclient, /usr/libexec/softether/vpnclient, PATH).
+#vpnclient_dir = "/opt/softether/vpnclient"
+
+# vpncmd target of the local VPN client service.
+#vpncmd_host = "localhost"
+
+# auto: NetworkManager if running, otherwise built-in (dhclient + systemd-resolved).
+#network_backend = "auto"        # auto | networkmanager | script
+
+# NetworkManager profile type for the tap interface.
+#nm_connection_type = "auto"     # auto | tun | generic
+
+#dhcp_client = "/usr/bin/dhclient"
+#connections_dir = "/etc/sevpn/connections"
+#state_dir = "/run/sevpn"
+#monitor_interval = 2
