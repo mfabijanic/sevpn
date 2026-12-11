@@ -18,13 +18,14 @@ row.info label.value {
 }
 
 /* Other rows in the main window and in dialogs (switches, combo boxes). */
-.compact row:not(.entry):not(.info) > box.header {
+.compact row:not(.info) > box.header {
   min-height: 38px;
 }
 
-/* Text fields keep room for their floating title. */
-.compact row.entry > box.header {
-  min-height: 44px;
+/* Form fields: title on the left, a slim field on the right. */
+.compact row.field entry,
+.compact row.field spinbutton {
+  min-height: 28px;
 }
 
 /* Connection list. */

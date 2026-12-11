@@ -19,17 +19,27 @@ fn split_list(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn entry(title: &str, value: &str) -> adw::EntryRow {
-    let row = adw::EntryRow::builder().title(title).build();
-    row.set_text(value);
+/// A row with the title on the left and `control` on the right, as in the main window.
+fn field_row(title: &str, control: &impl IsA<gtk::Widget>) -> adw::ActionRow {
+    control.set_valign(gtk::Align::Center);
+    let row = adw::ActionRow::builder().title(title).build();
+    row.add_css_class("field");
+    row.add_suffix(control);
+    row.set_activatable_widget(Some(control));
     row
 }
 
-fn spin(title: &str, value: f64, min: f64, max: f64) -> adw::SpinRow {
-    let row = adw::SpinRow::with_range(min, max, 1.0);
-    row.set_title(title);
-    row.set_value(value);
-    row
+fn entry(title: &str, value: &str) -> (adw::ActionRow, gtk::Entry) {
+    let entry = gtk::Entry::builder().text(value).width_request(240).build();
+    (field_row(title, &entry), entry)
+}
+
+fn spin(title: &str, value: f64, min: f64, max: f64) -> (adw::ActionRow, gtk::SpinButton) {
+    let spin = gtk::SpinButton::with_range(min, max, 1.0);
+    spin.set_numeric(true);
+    spin.set_width_chars(6);
+    spin.set_value(value);
+    (field_row(title, &spin), spin)
 }
 
 fn switch(title: &str, subtitle: Option<&str>, active: bool) -> adw::SwitchRow {
@@ -95,24 +105,26 @@ fn framed_dialog(
 pub fn connection_editor(parent: &impl IsA<gtk::Widget>, name: Option<String>, conn: Connection, sender: Sender<AppMsg>) {
     let is_new = name.is_none();
 
-    let name_row = entry(&t!("gui.field_name"), name.as_deref().unwrap_or(""));
-    name_row.set_sensitive(is_new);
-    let server = entry(&t!("gui.field_server"), &conn.server);
-    let server_ip = entry(&t!("gui.field_server_ip"), &conn.server_ip);
-    let port = spin(&t!("gui.field_port"), f64::from(conn.port), 1.0, 65535.0);
-    let hub = entry(&t!("gui.field_hub"), &conn.hub);
+    let (name_field, name_row) = entry(&t!("gui.field_name"), name.as_deref().unwrap_or(""));
+    name_field.set_sensitive(is_new);
+    let (server_field, server) = entry(&t!("gui.field_server"), &conn.server);
+    let (server_ip_field, server_ip) = entry(&t!("gui.field_server_ip"), &conn.server_ip);
+    server_ip.set_placeholder_text(Some(&t!("gui.optional")));
+    let (port_field, port) = spin(&t!("gui.field_port"), f64::from(conn.port), 1.0, 65535.0);
+    let (hub_field, hub) = entry(&t!("gui.field_hub"), &conn.hub);
 
-    let username = entry(&t!("gui.field_username"), &conn.username);
-    let password = adw::PasswordEntryRow::builder().title(t!("gui.field_password").as_ref()).build();
-    password.set_visible(is_new);
+    let (username_field, username) = entry(&t!("gui.field_username"), &conn.username);
+    let password = gtk::PasswordEntry::builder().show_peek_icon(true).width_request(240).build();
+    let password_field = field_row(&t!("gui.field_password"), &password);
+    password_field.set_visible(is_new);
     let auth = combo(
         &t!("gui.field_auth_type"),
         &[t!("gui.auth_standard").into_owned(), t!("gui.auth_radius").into_owned()],
         if conn.auth_type == AuthType::Radius { 1 } else { 0 },
     );
 
-    let nic = entry(&t!("gui.field_nic"), &conn.nic);
-    nic.set_tooltip_text(Some(&t!("gui.field_nic_hint")));
+    let (nic_field, nic) = entry(&t!("gui.field_nic"), &conn.nic);
+    nic_field.set_tooltip_text(Some(&t!("gui.field_nic_hint")));
 
     let route_mode = combo(
         &t!("gui.field_route_mode"),
@@ -127,17 +139,18 @@ pub fn connection_editor(parent: &impl IsA<gtk::Widget>, name: Option<String>, c
             RouteMode::Split => 2,
         },
     );
-    let routes = entry(&t!("gui.field_routes"), &conn.routes.join(", "));
-    routes.set_tooltip_text(Some(&t!("gui.field_routes_hint")));
+    let (routes_field, routes) = entry(&t!("gui.field_routes"), &conn.routes.join(", "));
+    routes_field.set_tooltip_text(Some(&t!("gui.field_routes_hint")));
     let allow_lan = switch(&t!("gui.field_allow_lan"), Some(&t!("gui.field_allow_lan_hint")), conn.allow_lan);
-    let local_networks = entry(&t!("gui.field_local_networks"), &conn.local_networks.join(", "));
-    local_networks.set_tooltip_text(Some(&t!("gui.field_local_networks_hint")));
-    local_networks.set_sensitive(conn.allow_lan);
+    let (local_networks_field, local_networks) =
+        entry(&t!("gui.field_local_networks"), &conn.local_networks.join(", "));
+    local_networks_field.set_tooltip_text(Some(&t!("gui.field_local_networks_hint")));
+    local_networks_field.set_sensitive(conn.allow_lan);
     {
-        let networks = local_networks.clone();
+        let networks = local_networks_field.clone();
         allow_lan.connect_active_notify(move |row| networks.set_sensitive(row.is_active()));
     }
-    let metric = spin(&t!("gui.field_metric"), f64::from(conn.default_metric), 1.0, 9999.0);
+    let (metric_field, metric) = spin(&t!("gui.field_metric"), f64::from(conn.default_metric), 1.0, 9999.0);
     let ipv6 = combo(
         &t!("gui.field_ipv6"),
         &[t!("gui.ipv6_auto").into_owned(), t!("gui.ipv6_disabled").into_owned()],
@@ -156,10 +169,10 @@ pub fn connection_editor(parent: &impl IsA<gtk::Widget>, name: Option<String>, c
     }
 
     let use_dhcp_dns = switch(&t!("gui.field_use_dhcp_dns"), None, conn.use_dhcp_dns);
-    let dns_servers = entry(&t!("gui.field_dns_servers"), &conn.dns_servers.join(", "));
-    dns_servers.set_tooltip_text(Some(&t!("gui.list_hint")));
-    let dns_search = entry(&t!("gui.field_dns_search"), &conn.dns_search.join(", "));
-    dns_search.set_tooltip_text(Some(&t!("gui.list_hint")));
+    let (dns_servers_field, dns_servers) = entry(&t!("gui.field_dns_servers"), &conn.dns_servers.join(", "));
+    dns_servers_field.set_tooltip_text(Some(&t!("gui.list_hint")));
+    let (dns_search_field, dns_search) = entry(&t!("gui.field_dns_search"), &conn.dns_search.join(", "));
+    dns_search_field.set_tooltip_text(Some(&t!("gui.list_hint")));
     let dns_default = switch(&t!("gui.field_dns_default_route"), None, conn.dns_default_route);
 
     let killswitch = switch(&t!("gui.field_killswitch"), Some(&t!("gui.field_killswitch_hint")), conn.killswitch);
@@ -170,10 +183,13 @@ pub fn connection_editor(parent: &impl IsA<gtk::Widget>, name: Option<String>, c
         let bypass = allow_bypass.clone();
         killswitch.connect_active_notify(move |row| bypass.set_sensitive(!row.is_active()));
     }
-    let connect_timeout = spin(&t!("gui.field_connect_timeout"), f64::from(conn.connect_timeout), 5.0, 600.0);
-    let dhcp_timeout = spin(&t!("gui.field_dhcp_timeout"), f64::from(conn.dhcp_timeout), 5.0, 600.0);
-    let retry_count = spin(&t!("gui.field_retry_count"), f64::from(conn.retry_count), 0.0, 9999.0);
-    let retry_interval = spin(&t!("gui.field_retry_interval"), f64::from(conn.retry_interval), 1.0, 3600.0);
+    let (connect_timeout_field, connect_timeout) =
+        spin(&t!("gui.field_connect_timeout"), f64::from(conn.connect_timeout), 5.0, 600.0);
+    let (dhcp_timeout_field, dhcp_timeout) =
+        spin(&t!("gui.field_dhcp_timeout"), f64::from(conn.dhcp_timeout), 5.0, 600.0);
+    let (retry_count_field, retry_count) = spin(&t!("gui.field_retry_count"), f64::from(conn.retry_count), 0.0, 9999.0);
+    let (retry_interval_field, retry_interval) =
+        spin(&t!("gui.field_retry_interval"), f64::from(conn.retry_interval), 1.0, 3600.0);
 
     // Suggest the adapter name from the connection name.
     if is_new {
@@ -187,26 +203,26 @@ pub fn connection_editor(parent: &impl IsA<gtk::Widget>, name: Option<String>, c
     page.add(&group(
         &t!("gui.group_server"),
         &[
-            name_row.upcast_ref(),
-            server.upcast_ref(),
-            port.upcast_ref(),
-            hub.upcast_ref(),
-            server_ip.upcast_ref(),
+            name_field.upcast_ref(),
+            server_field.upcast_ref(),
+            port_field.upcast_ref(),
+            hub_field.upcast_ref(),
+            server_ip_field.upcast_ref(),
         ],
     ));
     page.add(&group(
         &t!("gui.group_auth"),
-        &[username.upcast_ref(), password.upcast_ref(), auth.upcast_ref()],
+        &[username_field.upcast_ref(), password_field.upcast_ref(), auth.upcast_ref()],
     ));
     page.add(&group(
         &t!("gui.group_routing"),
         &[
-            nic.upcast_ref(),
+            nic_field.upcast_ref(),
             route_mode.upcast_ref(),
-            routes.upcast_ref(),
+            routes_field.upcast_ref(),
             allow_lan.upcast_ref(),
-            local_networks.upcast_ref(),
-            metric.upcast_ref(),
+            local_networks_field.upcast_ref(),
+            metric_field.upcast_ref(),
             ipv6.upcast_ref(),
             block_ipv6_leak.upcast_ref(),
         ],
@@ -215,8 +231,8 @@ pub fn connection_editor(parent: &impl IsA<gtk::Widget>, name: Option<String>, c
         &t!("gui.group_dns"),
         &[
             use_dhcp_dns.upcast_ref(),
-            dns_servers.upcast_ref(),
-            dns_search.upcast_ref(),
+            dns_servers_field.upcast_ref(),
+            dns_search_field.upcast_ref(),
             dns_default.upcast_ref(),
         ],
     ));
@@ -225,10 +241,10 @@ pub fn connection_editor(parent: &impl IsA<gtk::Widget>, name: Option<String>, c
         &[
             killswitch.upcast_ref(),
             allow_bypass.upcast_ref(),
-            connect_timeout.upcast_ref(),
-            dhcp_timeout.upcast_ref(),
-            retry_count.upcast_ref(),
-            retry_interval.upcast_ref(),
+            connect_timeout_field.upcast_ref(),
+            dhcp_timeout_field.upcast_ref(),
+            retry_count_field.upcast_ref(),
+            retry_interval_field.upcast_ref(),
         ],
     ));
 
