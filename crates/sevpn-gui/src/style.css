@@ -1,0 +1,55 @@
+/* Denser layout than the libadwaita defaults (rows of 50 px), closer to macOS settings. */
+
+/* Single-line data rows: name on the left, value on the right. */
+list > row.info {
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
+row.info > box.header {
+  min-height: 32px;
+}
+
+/* The same distance from the row edges as the title, for values of several lines. */
+row.info label.value {
+  opacity: var(--dim-opacity);
+  margin-top: 6px;
+  margin-bottom: 6px;
+}
+
+/* Other rows in the main window and in dialogs (switches, combo boxes). */
+.compact row:not(.entry):not(.info) > box.header {
+  min-height: 38px;
+}
+
+/* Text fields keep room for their floating title. */
+.compact row.entry > box.header {
+  min-height: 44px;
+}
+
+/* Connection list. */
+.navigation-sidebar.compact > row > box.header {
+  min-height: 34px;
+  margin-left: 8px;
+  margin-right: 8px;
+}
+
+.navigation-sidebar.compact > row label.state {
+  opacity: var(--dim-opacity);
+}
+
+/* Bypass and blocked traffic keep their full color. */
+.navigation-sidebar.compact > row label.state.warning,
+.navigation-sidebar.compact > row label.state.error {
+  opacity: 1;
+}
+
+/* Group titles as small section headings. */
+.compact preferencesgroup > box > box.header .heading,
+.compact preferencesgroup > box > box.header .title {
+  font-size: 0.9em;
+}
+
+.compact preferencesgroup > box > box.header:not(.single-line) {
+  margin-bottom: 2px;
+}

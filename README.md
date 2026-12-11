@@ -15,7 +15,8 @@ Project.
 - **sevpn-gui** – GTK 4 / libadwaita window and tray icon (StatusNotifierItem).
 
 The interface language follows the system locale (English, Croatian), and it can be changed
-in Preferences.
+in Preferences. On Omarchy the window takes the colors of the active theme and follows theme
+changes; "Omarchy theme colors" in Preferences switches this off.
 
 ## Requirements
 

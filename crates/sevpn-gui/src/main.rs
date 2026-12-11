@@ -4,6 +4,7 @@ mod app;
 mod client;
 mod dialogs;
 mod settings;
+mod style;
 mod tray;
 
 use std::path::PathBuf;

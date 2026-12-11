@@ -67,7 +67,8 @@ fn framed_dialog(
     let dialog = adw::Dialog::builder()
         .title(title)
         .content_width(620)
-        .content_height(720)
+        .content_height(640)
+        .css_classes(["compact"])
         .build();
     let header = adw::HeaderBar::new();
     if let Some(btn) = primary {
@@ -353,6 +354,7 @@ pub fn text(parent: &impl IsA<gtk::Widget>, title: &str, text: &str) {
 pub fn preferences(parent: &impl IsA<gtk::Widget>, current: &settings::GuiSettings, sender: Sender<AppMsg>) {
     let dialog = adw::PreferencesDialog::new();
     dialog.set_title(&t!("gui.preferences"));
+    dialog.add_css_class("compact");
     let page = adw::PreferencesPage::new();
 
     let languages = ["system", "en", "hr"];
@@ -375,11 +377,17 @@ pub fn preferences(parent: &impl IsA<gtk::Widget>, current: &settings::GuiSettin
         let sender = sender.clone();
         autostart.connect_active_notify(move |row| sender.emit(AppMsg::SetAutostart(row.is_active())));
     }
-    hidden.connect_active_notify(move |row| sender.emit(AppMsg::SetStartHidden(row.is_active())));
+    {
+        let sender = sender.clone();
+        hidden.connect_active_notify(move |row| sender.emit(AppMsg::SetStartHidden(row.is_active())));
+    }
+    let omarchy = switch(&t!("gui.pref_omarchy_theme"), Some(&t!("gui.pref_omarchy_theme_hint")), current.omarchy_theme);
+    omarchy.set_visible(crate::style::omarchy_available());
+    omarchy.connect_active_notify(move |row| sender.emit(AppMsg::SetOmarchyTheme(row.is_active())));
 
     page.add(&group(
         &t!("gui.group_general"),
-        &[language.upcast_ref(), autostart.upcast_ref(), hidden.upcast_ref()],
+        &[language.upcast_ref(), autostart.upcast_ref(), hidden.upcast_ref(), omarchy.upcast_ref()],
     ));
     dialog.add(&page);
     dialog.present(Some(parent));

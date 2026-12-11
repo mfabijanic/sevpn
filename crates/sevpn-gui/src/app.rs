@@ -13,6 +13,7 @@ use sevpn_core::config::Connection;
 use crate::dialogs::{self, ImportKind};
 use crate::settings::{self, GuiSettings};
 use crate::tray::{self, Tray};
+use crate::style;
 use crate::{APP_ID, client};
 
 pub struct AppInit {
@@ -38,7 +39,9 @@ pub struct App {
 #[derive(Debug)]
 pub enum AppMsg {
     Select(String),
-    ToggleSelected,
+    /// The connect switch of the selected connection.
+    SetConnected(bool),
+    SetOmarchyTheme(bool),
     Connect(String),
     Disconnect(String),
     NewConnection,
@@ -155,17 +158,34 @@ impl App {
             self.list_box.remove(&child);
         }
         for c in &self.connections {
+            // The sidebar is narrow: a short state here, the full one in the tooltip.
+            let (label, detail, class) = if c.killswitch_held && !c.state.is_active() {
+                (t!("gui.list_blocked").into_owned(), Some(t!("label.killswitch_held")), Some("error"))
+            } else if c.bypass {
+                (t!("gui.list_bypass").into_owned(), Some(t!("label.bypass_on")), Some("warning"))
+            } else {
+                (c.state.label(), None, None)
+            };
+            let mut tooltip = format!("{}:{}", c.server, c.port);
+            if let Some(detail) = detail {
+                tooltip.push('\n');
+                tooltip.push_str(&detail);
+            }
             let row = adw::ActionRow::builder()
                 .title(&c.name)
-                .subtitle(if c.killswitch_held && !c.state.is_active() {
-                    format!("{} · {}", c.state.label(), t!("label.killswitch_held"))
-                } else if c.bypass {
-                    format!("{} · {}", c.state.label(), t!("label.bypass_on"))
-                } else {
-                    format!("{} · {}", c.state.label(), c.server)
-                })
+                .title_lines(1)
+                .tooltip_text(tooltip)
                 .activatable(true)
                 .build();
+            let state = gtk::Label::new(Some(&label));
+            state.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            state.set_max_width_chars(14);
+            state.add_css_class("caption");
+            state.add_css_class("state");
+            if let Some(class) = class {
+                state.add_css_class(class);
+            }
+            row.add_suffix(&state);
             row.set_widget_name(&c.name);
             let icon = gtk::Image::from_icon_name(match c.state {
                 ConnState::Connected => "network-vpn-symbolic",
@@ -222,7 +242,7 @@ impl Component for App {
         #[root]
         main_window = adw::ApplicationWindow {
             set_title: Some(&t!("gui.app_name")),
-            set_default_size: (940, 640),
+            set_default_size: (820, 560),
             set_icon_name: Some(APP_ID),
             connect_close_request[sender] => move |_| {
                 sender.input(AppMsg::CloseRequested);
@@ -233,7 +253,8 @@ impl Component for App {
             toasts -> adw::ToastOverlay {
                 #[local_ref]
                 split -> adw::NavigationSplitView {
-                    set_min_sidebar_width: 260.0,
+                    set_min_sidebar_width: 220.0,
+                    set_max_sidebar_width: 280.0,
 
                     #[wrap(Some)]
                     set_sidebar = &adw::NavigationPage {
@@ -301,6 +322,7 @@ impl Component for App {
                                     #[local_ref]
                                     list_box -> gtk::ListBox {
                                         add_css_class: "navigation-sidebar",
+                                        add_css_class: "compact",
                                         connect_row_activated[sender] => move |_, row| {
                                             sender.input(AppMsg::Select(row.widget_name().to_string()));
                                         },
@@ -353,24 +375,71 @@ impl Component for App {
                                     #[watch]
                                     set_subtitle: &model.summary_field(|c| c.state.label()),
                                 },
-                                pack_end = &gtk::Button {
+                                pack_end = &gtk::MenuButton {
+                                    set_icon_name: "view-more-symbolic",
+                                    set_tooltip_text: Some(&t!("gui.more")),
                                     #[watch]
                                     set_visible: model.selected.is_some(),
-                                    #[watch]
-                                    set_sensitive: !model.selected_state().is_busy(),
-                                    #[watch]
-                                    set_label: &if model.selected_state().is_active() {
-                                        t!("gui.disconnect")
-                                    } else {
-                                        t!("gui.connect")
+                                    #[wrap(Some)]
+                                    set_popover = &gtk::Popover {
+                                        gtk::Box {
+                                            set_orientation: gtk::Orientation::Vertical,
+                                            gtk::Button {
+                                                set_label: &t!("gui.edit"),
+                                                add_css_class: "flat",
+                                                connect_clicked => AppMsg::EditSelected,
+                                            },
+                                            gtk::Button {
+                                                set_label: &t!("gui.password"),
+                                                add_css_class: "flat",
+                                                connect_clicked => AppMsg::PasswordSelected,
+                                            },
+                                            gtk::Button {
+                                                set_label: &t!("gui.diagnostics"),
+                                                add_css_class: "flat",
+                                                connect_clicked => AppMsg::DiagnoseSelected,
+                                            },
+                                            gtk::Button {
+                                                set_label: &t!("gui.log"),
+                                                add_css_class: "flat",
+                                                connect_clicked => AppMsg::LogSelected,
+                                            },
+                                            gtk::Separator {},
+                                            gtk::Button {
+                                                set_label: &t!("gui.delete"),
+                                                add_css_class: "flat",
+                                                add_css_class: "error",
+                                                connect_clicked => AppMsg::DeleteSelected,
+                                            },
+                                        },
                                     },
+                                },
+                                pack_end = &gtk::Box {
+                                    set_spacing: 8,
                                     #[watch]
-                                    set_css_classes: if model.selected_state().is_active() {
-                                        &["destructive-action"]
-                                    } else {
-                                        &["suggested-action"]
+                                    set_visible: model.selected.is_some(),
+                                    adw::Spinner {
+                                        #[watch]
+                                        set_visible: model.selected_state().is_busy()
+                                            || model.selected_state() == ConnState::Reconnecting,
                                     },
-                                    connect_clicked => AppMsg::ToggleSelected,
+                                    gtk::Switch {
+                                        set_valign: gtk::Align::Center,
+                                        #[watch]
+                                        set_active: model.selected_state().is_active(),
+                                        #[watch]
+                                        set_sensitive: !model.selected_state().is_busy(),
+                                        #[watch]
+                                        set_tooltip_text: Some(&if model.selected_state().is_active() {
+                                            t!("gui.disconnect")
+                                        } else {
+                                            t!("gui.connect")
+                                        }),
+                                        connect_state_set[sender] => move |_, on| {
+                                            sender.input(AppMsg::SetConnected(on));
+                                            gtk::glib::Propagation::Proceed
+                                        },
+                                    },
                                 },
                             },
                             add_top_bar = &adw::Banner {
@@ -394,22 +463,31 @@ impl Component for App {
                                 add_named[Some("details")] = &gtk::ScrolledWindow {
                                     set_hscrollbar_policy: gtk::PolicyType::Never,
                                     adw::Clamp {
-                                        set_maximum_size: 760,
+                                        set_maximum_size: 1100,
                                         // Pixels: a small text scale must not narrow the content.
                                         set_unit: adw::LengthUnit::Px,
                                         set_tightening_threshold: 760,
                                         gtk::Box {
                                             set_orientation: gtk::Orientation::Vertical,
-                                            set_spacing: 24,
-                                            set_margin_all: 24,
+                                            add_css_class: "compact",
+                                            set_spacing: 18,
+                                            set_margin_all: 16,
 
                                             adw::PreferencesGroup {
                                                 set_title: &t!("gui.group_status"),
                                                 adw::ActionRow {
-                                                    add_css_class: "property",
+                                                    add_css_class: "info",
                                                     set_title: &t!("label.state"),
-                                                    #[watch]
-                                                    set_subtitle: &model.summary_field(|c| c.state.label()),
+                                                    add_suffix = &gtk::Label {
+                                                        add_css_class: "value",
+                                                        set_selectable: true,
+                                                        set_xalign: 1.0,
+                                                        set_wrap: true,
+                                                        set_wrap_mode: gtk::pango::WrapMode::Word,
+                                                        set_justify: gtk::Justification::Right,
+                                                        #[watch]
+                                                        set_label: &model.summary_field(|c| c.state.label()),
+                                                    },
                                                 },
                                                 adw::SwitchRow {
                                                     set_title: &t!("gui.bypass"),
@@ -441,22 +519,46 @@ impl Component for App {
                                                     set_visible: model.current().is_some_and(|c| c.error.is_some()),
                                                 },
                                                 adw::ActionRow {
-                                                    add_css_class: "property",
+                                                    add_css_class: "info",
                                                     set_title: &t!("label.server"),
-                                                    #[watch]
-                                                    set_subtitle: &model.summary_field(|c| format!("{}:{}", c.server, c.port)),
+                                                    add_suffix = &gtk::Label {
+                                                        add_css_class: "value",
+                                                        set_selectable: true,
+                                                        set_xalign: 1.0,
+                                                        set_wrap: true,
+                                                        set_wrap_mode: gtk::pango::WrapMode::Word,
+                                                        set_justify: gtk::Justification::Right,
+                                                        #[watch]
+                                                        set_label: &model.summary_field(|c| format!("{}:{}", c.server, c.port)),
+                                                    },
                                                 },
                                                 adw::ActionRow {
-                                                    add_css_class: "property",
+                                                    add_css_class: "info",
                                                     set_title: &t!("label.hub"),
-                                                    #[watch]
-                                                    set_subtitle: &model.summary_field(|c| c.hub.clone()),
+                                                    add_suffix = &gtk::Label {
+                                                        add_css_class: "value",
+                                                        set_selectable: true,
+                                                        set_xalign: 1.0,
+                                                        set_wrap: true,
+                                                        set_wrap_mode: gtk::pango::WrapMode::Word,
+                                                        set_justify: gtk::Justification::Right,
+                                                        #[watch]
+                                                        set_label: &model.summary_field(|c| c.hub.clone()),
+                                                    },
                                                 },
                                                 adw::ActionRow {
-                                                    add_css_class: "property",
+                                                    add_css_class: "info",
                                                     set_title: &t!("label.username"),
-                                                    #[watch]
-                                                    set_subtitle: &model.summary_field(|c| c.username.clone()),
+                                                    add_suffix = &gtk::Label {
+                                                        add_css_class: "value",
+                                                        set_selectable: true,
+                                                        set_xalign: 1.0,
+                                                        set_wrap: true,
+                                                        set_wrap_mode: gtk::pango::WrapMode::Word,
+                                                        set_justify: gtk::Justification::Right,
+                                                        #[watch]
+                                                        set_label: &model.summary_field(|c| c.username.clone()),
+                                                    },
                                                 },
                                             },
 
@@ -465,40 +567,88 @@ impl Component for App {
                                                 #[watch]
                                                 set_visible: model.selected_state().is_active(),
                                                 adw::ActionRow {
-                                                    add_css_class: "property",
+                                                    add_css_class: "info",
                                                     set_title: &t!("label.session"),
-                                                    #[watch]
-                                                    set_subtitle: &model.st(|s| s.session.status.clone()),
+                                                    add_suffix = &gtk::Label {
+                                                        add_css_class: "value",
+                                                        set_selectable: true,
+                                                        set_xalign: 1.0,
+                                                        set_wrap: true,
+                                                        set_wrap_mode: gtk::pango::WrapMode::Word,
+                                                        set_justify: gtk::Justification::Right,
+                                                        #[watch]
+                                                        set_label: &model.st(|s| s.session.status.clone()),
+                                                    },
                                                 },
                                                 adw::ActionRow {
-                                                    add_css_class: "property",
+                                                    add_css_class: "info",
                                                     set_title: &t!("label.connected_since"),
-                                                    #[watch]
-                                                    set_subtitle: &model.st(|s| s.connected_since.map(since).unwrap_or_default()),
+                                                    add_suffix = &gtk::Label {
+                                                        add_css_class: "value",
+                                                        set_selectable: true,
+                                                        set_xalign: 1.0,
+                                                        set_wrap: true,
+                                                        set_wrap_mode: gtk::pango::WrapMode::Word,
+                                                        set_justify: gtk::Justification::Right,
+                                                        #[watch]
+                                                        set_label: &model.st(|s| s.connected_since.map(since).unwrap_or_default()),
+                                                    },
                                                 },
                                                 adw::ActionRow {
-                                                    add_css_class: "property",
+                                                    add_css_class: "info",
                                                     set_title: &t!("label.protocol"),
-                                                    #[watch]
-                                                    set_subtitle: &model.st(|s| s.session.protocol.clone()),
+                                                    add_suffix = &gtk::Label {
+                                                        add_css_class: "value",
+                                                        set_selectable: true,
+                                                        set_xalign: 1.0,
+                                                        set_wrap: true,
+                                                        set_wrap_mode: gtk::pango::WrapMode::Word,
+                                                        set_justify: gtk::Justification::Right,
+                                                        #[watch]
+                                                        set_label: &model.st(|s| s.session.protocol.clone()),
+                                                    },
                                                 },
                                                 adw::ActionRow {
-                                                    add_css_class: "property",
+                                                    add_css_class: "info",
                                                     set_title: &t!("label.udp_acceleration"),
-                                                    #[watch]
-                                                    set_subtitle: &model.st(|s| s.session.udp_acceleration.clone()),
+                                                    add_suffix = &gtk::Label {
+                                                        add_css_class: "value",
+                                                        set_selectable: true,
+                                                        set_xalign: 1.0,
+                                                        set_wrap: true,
+                                                        set_wrap_mode: gtk::pango::WrapMode::Word,
+                                                        set_justify: gtk::Justification::Right,
+                                                        #[watch]
+                                                        set_label: &model.st(|s| s.session.udp_acceleration.clone()),
+                                                    },
                                                 },
                                                 adw::ActionRow {
-                                                    add_css_class: "property",
+                                                    add_css_class: "info",
                                                     set_title: &t!("label.sent"),
-                                                    #[watch]
-                                                    set_subtitle: &model.st(|s| s.session.bytes_sent.clone()),
+                                                    add_suffix = &gtk::Label {
+                                                        add_css_class: "value",
+                                                        set_selectable: true,
+                                                        set_xalign: 1.0,
+                                                        set_wrap: true,
+                                                        set_wrap_mode: gtk::pango::WrapMode::Word,
+                                                        set_justify: gtk::Justification::Right,
+                                                        #[watch]
+                                                        set_label: &model.st(|s| s.session.bytes_sent.clone()),
+                                                    },
                                                 },
                                                 adw::ActionRow {
-                                                    add_css_class: "property",
+                                                    add_css_class: "info",
                                                     set_title: &t!("label.received"),
-                                                    #[watch]
-                                                    set_subtitle: &model.st(|s| s.session.bytes_received.clone()),
+                                                    add_suffix = &gtk::Label {
+                                                        add_css_class: "value",
+                                                        set_selectable: true,
+                                                        set_xalign: 1.0,
+                                                        set_wrap: true,
+                                                        set_wrap_mode: gtk::pango::WrapMode::Word,
+                                                        set_justify: gtk::Justification::Right,
+                                                        #[watch]
+                                                        set_label: &model.st(|s| s.session.bytes_received.clone()),
+                                                    },
                                                 },
                                             },
 
@@ -507,51 +657,110 @@ impl Component for App {
                                                 #[watch]
                                                 set_visible: model.selected_state().is_active(),
                                                 adw::ActionRow {
-                                                    add_css_class: "property",
+                                                    add_css_class: "info",
                                                     set_title: &t!("label.interface"),
-                                                    #[watch]
-                                                    set_subtitle: &model.st(|s| s.interface.clone()),
+                                                    add_suffix = &gtk::Label {
+                                                        add_css_class: "value",
+                                                        set_selectable: true,
+                                                        set_xalign: 1.0,
+                                                        set_wrap: true,
+                                                        set_wrap_mode: gtk::pango::WrapMode::Word,
+                                                        set_justify: gtk::Justification::Right,
+                                                        #[watch]
+                                                        set_label: &model.st(|s| s.interface.clone()),
+                                                    },
                                                 },
                                                 adw::ActionRow {
-                                                    add_css_class: "property",
+                                                    add_css_class: "info",
                                                     set_title: &t!("label.addresses"),
-                                                    #[watch]
-                                                    set_subtitle: &model.st(|s| s.net.addresses.join(", ")),
+                                                    add_suffix = &gtk::Label {
+                                                        add_css_class: "value",
+                                                        set_selectable: true,
+                                                        set_xalign: 1.0,
+                                                        set_wrap: true,
+                                                        set_wrap_mode: gtk::pango::WrapMode::Word,
+                                                        set_justify: gtk::Justification::Right,
+                                                        #[watch]
+                                                        set_label: &model.st(|s| s.net.addresses.join("\n")),
+                                                    },
                                                 },
                                                 adw::ActionRow {
-                                                    add_css_class: "property",
+                                                    add_css_class: "info",
                                                     set_title: &t!("label.gateway"),
-                                                    #[watch]
-                                                    set_subtitle: &model.st(|s| s.net.gateway.clone()),
+                                                    add_suffix = &gtk::Label {
+                                                        add_css_class: "value",
+                                                        set_selectable: true,
+                                                        set_xalign: 1.0,
+                                                        set_wrap: true,
+                                                        set_wrap_mode: gtk::pango::WrapMode::Word,
+                                                        set_justify: gtk::Justification::Right,
+                                                        #[watch]
+                                                        set_label: &model.st(|s| s.net.gateway.clone()),
+                                                    },
                                                 },
                                                 adw::ActionRow {
-                                                    add_css_class: "property",
+                                                    add_css_class: "info",
                                                     set_title: &t!("label.dns"),
-                                                    #[watch]
-                                                    set_subtitle: &model.st(|s| s.net.dns.join(", ")),
+                                                    add_suffix = &gtk::Label {
+                                                        add_css_class: "value",
+                                                        set_selectable: true,
+                                                        set_xalign: 1.0,
+                                                        set_wrap: true,
+                                                        set_wrap_mode: gtk::pango::WrapMode::Word,
+                                                        set_justify: gtk::Justification::Right,
+                                                        #[watch]
+                                                        set_label: &model.st(|s| s.net.dns.join("\n")),
+                                                    },
                                                 },
                                                 adw::ActionRow {
-                                                    add_css_class: "property",
+                                                    add_css_class: "info",
                                                     set_title: &t!("label.search"),
-                                                    #[watch]
-                                                    set_subtitle: &model.st(|s| s.net.search.join(", ")),
+                                                    add_suffix = &gtk::Label {
+                                                        add_css_class: "value",
+                                                        set_selectable: true,
+                                                        set_xalign: 1.0,
+                                                        set_wrap: true,
+                                                        set_wrap_mode: gtk::pango::WrapMode::Word,
+                                                        set_justify: gtk::Justification::Right,
+                                                        #[watch]
+                                                        set_label: &model.st(|s| s.net.search.join("\n")),
+                                                    },
                                                 },
                                                 adw::ActionRow {
-                                                    add_css_class: "property",
+                                                    add_css_class: "info",
                                                     set_title: &t!("label.routes"),
-                                                    #[watch]
-                                                    set_subtitle: &model.st(|s| s.net.routes.join("\n")),
+                                                    add_suffix = &gtk::Label {
+                                                        add_css_class: "value",
+                                                        set_selectable: true,
+                                                        set_xalign: 1.0,
+                                                        set_wrap: true,
+                                                        set_wrap_mode: gtk::pango::WrapMode::Word,
+                                                        set_justify: gtk::Justification::Right,
+                                                        #[watch]
+                                                        set_label: &model.st(|s| s.net.routes.join("\n")),
+                                                    },
                                                 },
                                                 adw::ActionRow {
-                                                    add_css_class: "property",
+                                                    add_css_class: "info",
                                                     set_title: &t!("label.backend"),
-                                                    #[watch]
-                                                    set_subtitle: &model.st(|s| s.net.backend.clone()),
+                                                    add_suffix = &gtk::Label {
+                                                        add_css_class: "value",
+                                                        set_selectable: true,
+                                                        set_xalign: 1.0,
+                                                        set_wrap: true,
+                                                        set_wrap_mode: gtk::pango::WrapMode::Word,
+                                                        set_justify: gtk::Justification::Right,
+                                                        #[watch]
+                                                        set_label: &model.st(|s| s.net.backend.clone()),
+                                                    },
                                                 },
                                                 adw::ActionRow {
-                                                    add_css_class: "property",
+                                                    add_css_class: "info",
                                                     set_title: &t!("label.ipv6_leak"),
-                                                    set_subtitle: &t!("label.blocked"),
+                                                    add_suffix = &gtk::Label {
+                                                        add_css_class: "value",
+                                                        set_label: &t!("label.blocked"),
+                                                    },
                                                     #[watch]
                                                     set_visible: model.status.as_ref().is_some_and(|s| {
                                                         s.ipv6_leak_blocked && Some(&s.name) == model.selected.as_ref()
@@ -559,35 +768,6 @@ impl Component for App {
                                                 },
                                             },
 
-                                            gtk::FlowBox {
-                                                set_selection_mode: gtk::SelectionMode::None,
-                                                set_column_spacing: 8,
-                                                set_row_spacing: 8,
-                                                set_max_children_per_line: 5,
-                                                set_min_children_per_line: 1,
-                                                set_homogeneous: true,
-                                                gtk::Button {
-                                                    set_label: &t!("gui.edit"),
-                                                    connect_clicked => AppMsg::EditSelected,
-                                                },
-                                                gtk::Button {
-                                                    set_label: &t!("gui.password"),
-                                                    connect_clicked => AppMsg::PasswordSelected,
-                                                },
-                                                gtk::Button {
-                                                    set_label: &t!("gui.diagnostics"),
-                                                    connect_clicked => AppMsg::DiagnoseSelected,
-                                                },
-                                                gtk::Button {
-                                                    set_label: &t!("gui.log"),
-                                                    connect_clicked => AppMsg::LogSelected,
-                                                },
-                                                gtk::Button {
-                                                    set_label: &t!("gui.delete"),
-                                                    add_css_class: "destructive-action",
-                                                    connect_clicked => AppMsg::DeleteSelected,
-                                                },
-                                            },
                                         },
                                     },
                                 },
@@ -621,6 +801,7 @@ impl Component for App {
             split: split.clone(),
         };
         let widgets = view_output!();
+        style::init(model.settings.omarchy_theme);
 
         // Narrow windows: show one pane at a time.
         let bp = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
@@ -722,15 +903,19 @@ impl Component for App {
                 self.split.set_show_content(true);
                 self.refresh(&sender);
             }
-            AppMsg::ToggleSelected => {
-                if let Some(c) = self.current() {
-                    let msg = if c.state.is_active() {
-                        AppMsg::Disconnect(c.name.clone())
-                    } else {
-                        AppMsg::Connect(c.name.clone())
-                    };
-                    sender.input(msg);
+            AppMsg::SetConnected(on) => {
+                // The switch also reports values set from the model.
+                if let Some(c) = self.current()
+                    && c.state.is_active() != on
+                    && !c.state.is_busy()
+                {
+                    sender.input(if on { AppMsg::Connect(c.name.clone()) } else { AppMsg::Disconnect(c.name.clone()) });
                 }
+            }
+            AppMsg::SetOmarchyTheme(on) => {
+                self.settings.omarchy_theme = on;
+                self.settings.save();
+                style::set_follow_omarchy(on);
             }
             AppMsg::Connect(name) => {
                 if let Some(c) = self.connections.iter_mut().find(|c| c.name == name) {

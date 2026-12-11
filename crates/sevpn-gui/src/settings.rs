@@ -15,6 +15,8 @@ pub struct GuiSettings {
     pub start_hidden: bool,
     /// Last selected connection.
     pub last_connection: String,
+    /// Use the colors of the active Omarchy theme.
+    pub omarchy_theme: bool,
 }
 
 impl Default for GuiSettings {
@@ -23,6 +25,7 @@ impl Default for GuiSettings {
             language: "system".into(),
             start_hidden: false,
             last_connection: String::new(),
+            omarchy_theme: true,
         }
     }
 }
