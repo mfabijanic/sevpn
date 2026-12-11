@@ -156,9 +156,27 @@ pub fn quote_arg(s: &str) -> String {
     format!("\"{s}\"")
 }
 
+/// Escape a file path given to vpncmd as an unnamed argument.
+///
+/// vpncmd takes an argument that starts with a single `/` for a parameter name (like `/HUB:`)
+/// and rejects it; a doubled `/` makes it a plain value.
+pub fn path_arg(path: &str) -> String {
+    if path.starts_with('/') {
+        format!("/{path}")
+    } else {
+        path.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn absolute_path_is_not_a_parameter() {
+        assert_eq!(path_arg("/run/sevpn/a.vpn"), "//run/sevpn/a.vpn");
+        assert_eq!(path_arg("a.vpn"), "a.vpn");
+    }
 
     const STATUS: &str = "vpncmd command - SoftEther VPN Command Line Management Utility\n\
         Item,Value\n\

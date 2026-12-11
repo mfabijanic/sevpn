@@ -237,7 +237,8 @@ impl VpnClient {
     }
 
     pub async fn import(&self, path: &Path) -> Result<(), VpnCmdError> {
-        self.cmd("AccountImport", &[&path.display().to_string()]).await.map(|_| ())
+        let path = vpncmd::path_arg(&path.display().to_string());
+        self.cmd("AccountImport", &[&path]).await.map(|_| ())
     }
 
     pub async fn delete_account(&self, name: &str) -> Result<(), VpnCmdError> {
