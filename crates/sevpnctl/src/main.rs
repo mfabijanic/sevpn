@@ -95,6 +95,17 @@ enum Cmd {
     },
     /// Set the account password (asked interactively)
     Password,
+    /// Internet bypass: internet traffic and DNS outside the VPN while it stays connected
+    Bypass {
+        #[arg(value_enum)]
+        state: OnOff,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum OnOff {
+    On,
+    Off,
 }
 
 fn fail(e: &SevpnError) -> ! {
@@ -270,6 +281,9 @@ fn print_status(st: &Status, brief: bool) {
     }
     if st.killswitch_held {
         row(&t!("label.killswitch"), &t!("label.killswitch_held"));
+    }
+    if st.bypass {
+        row(&t!("label.bypass"), &t!("label.bypass_on"));
     }
     row(&t!("label.session"), &st.session.status);
     row(&t!("label.server"), &st.session.server);
@@ -476,6 +490,16 @@ async fn main() {
             proxy.set_password(&name, &pw).await.or_fail();
             println!("{}", t!("cli.password_set"));
         }
+        Cmd::Bypass { state } => {
+            let name = pick(&proxy, &cli.connection).await;
+            let on = matches!(state, OnOff::On);
+            proxy.set_bypass(&name, on).await.or_fail();
+            if on {
+                println!("{}", t!("cli.bypass_on", name = name));
+            } else {
+                println!("{}", t!("cli.bypass_off", name = name));
+            }
+        }
     }
 }
 
@@ -548,6 +572,8 @@ mod completion_tests {
         assert_eq!(complete(&["help", ""]), expected);
         assert_eq!(complete(&["imp"]), set(&["import-vpn", "import-legacy"]));
         assert_eq!(complete(&["up", ""]), set(&[]));
+        assert_eq!(complete(&["bypass", ""]), set(&["on", "off"]));
+        assert_eq!(complete(&["bypass", "on", ""]), set(&[]));
     }
 
     #[test]

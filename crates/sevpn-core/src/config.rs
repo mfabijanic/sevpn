@@ -177,6 +177,11 @@ pub struct Connection {
     /// Block all traffic outside the VPN while connected.
     #[serde(default)]
     pub killswitch: bool,
+    /// Let the user send internet traffic and DNS outside the VPN for a while (internet
+    /// bypass), the VPN networks staying reachable. Never together with the kill switch.
+    // Left out when unset, so that older versions still read the file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_bypass: bool,
 
     #[serde(default = "default_retry_count")]
     pub retry_count: u32,
@@ -209,6 +214,7 @@ impl Default for Connection {
             dns_search: Vec::new(),
             dns_default_route: true,
             killswitch: false,
+            allow_bypass: false,
             retry_count: default_retry_count(),
             retry_interval: default_retry_interval(),
         }
@@ -303,6 +309,25 @@ impl Connection {
             }
         }
         out
+    }
+
+    /// The internet bypass may be switched on.
+    pub fn bypass_allowed(&self) -> bool {
+        self.allow_bypass && !self.killswitch
+    }
+
+    /// Network configuration while the internet bypass is on: no default route and no DNS
+    /// from the VPN, so internet traffic and DNS use the local network as before connecting.
+    /// The VPN networks (pushed and configured routes) stay.
+    pub fn bypassed(&self) -> Connection {
+        Connection {
+            route_mode: RouteMode::Split,
+            use_dhcp_dns: false,
+            dns_servers: Vec::new(),
+            dns_search: Vec::new(),
+            dns_default_route: false,
+            ..self.clone()
+        }
     }
 
     /// SoftEther account name for this connection.
@@ -477,6 +502,28 @@ mod tests {
             c.local_networks = vec![bad.into()];
             assert_eq!(c.validate().unwrap_err().field, "local_networks");
         }
+    }
+
+    #[test]
+    fn bypass() {
+        assert!(!sample().to_toml().contains("allow_bypass"));
+        assert!(!sample().bypass_allowed());
+        let c = Connection {
+            allow_bypass: true,
+            routes: vec!["192.0.2.0/24".into()],
+            dns_servers: vec!["192.0.2.53".into()],
+            dns_search: vec!["example.com".into()],
+            ..sample()
+        };
+        assert_eq!(Connection::from_toml(&c.to_toml()).unwrap(), c);
+        assert!(c.bypass_allowed());
+        assert!(!Connection { killswitch: true, ..c.clone() }.bypass_allowed());
+        let b = c.bypassed();
+        assert_eq!(b.route_mode, RouteMode::Split);
+        assert!(!b.use_dhcp_dns && !b.dns_default_route);
+        assert!(b.dns_servers.is_empty() && b.dns_search.is_empty());
+        assert_eq!(b.routes, c.routes);
+        assert_eq!(b.interface(), c.interface());
     }
 
     #[test]

@@ -232,10 +232,17 @@ impl Netlink {
         None
     }
 
-    /// Whether IPv6 traffic to the internet would leave through `iface`.
-    pub async fn ipv6_default_via(&self, iface: &str) -> bool {
-        // 2000::/3 is global unicast; any address there tells the default route.
-        let probe = IpAddr::V6(Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888));
+    /// Whether traffic to the internet would leave through `iface`.
+    ///
+    /// Asks the kernel for the route to a documentation address (RFC 5737 TEST-NET-3,
+    /// RFC 3849); nothing is sent, and no network routes those addresses specially, so the
+    /// answer is the default route.
+    pub async fn default_via(&self, iface: &str, ipv6: bool) -> bool {
+        let probe = if ipv6 {
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1))
+        } else {
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1))
+        };
         self.lookup(probe).await.is_some_and(|r| r.oif == iface)
     }
 
@@ -279,6 +286,36 @@ impl Netlink {
         for msg in msgs {
             let _ = self.handle.address().del(msg).execute().await;
         }
+    }
+
+    /// The default route through an interface: gateway and metric (lowest metric first).
+    pub async fn default_route_on(&self, name: &str, ipv6: bool) -> Option<(Option<IpAddr>, u32)> {
+        use rtnetlink::packet_route::AddressFamily;
+        let index = self.link_index(name).await?;
+        let family = if ipv6 { AddressFamily::Inet6 } else { AddressFamily::Inet };
+        let mut stream = self.handle.route().dump().match_family(family).match_oif(index).execute();
+        let mut best: Option<(Option<IpAddr>, u32)> = None;
+        while let Ok(Some(route)) = stream.try_next().await {
+            if route.header.destination_prefix_length != 0
+                || route.header.table != 254
+                || route.header.kind != RouteType::Unicast
+            {
+                continue;
+            }
+            let (mut gateway, mut oif, mut metric) = (None, None, 0);
+            for attr in &route.attributes {
+                match attr {
+                    RouteAttribute::Gateway(g) => gateway = route_ip(g),
+                    RouteAttribute::Oif(i) => oif = Some(*i),
+                    RouteAttribute::Priority(p) => metric = *p,
+                    _ => {}
+                }
+            }
+            if oif == Some(index) && best.is_none_or(|(_, m)| metric < m) {
+                best = Some((gateway, metric));
+            }
+        }
+        best
     }
 
     /// Routes (IPv4, then IPv6) through an interface, formatted like `ip route`.

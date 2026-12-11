@@ -155,6 +155,23 @@ impl Service {
         self.manager.disconnect(name).await
     }
 
+    async fn set_bypass(
+        &self,
+        name: &str,
+        enabled: bool,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<(), SevpnError> {
+        // Not more than disconnecting, which the same users may do.
+        self.authorize(conn, &header, ACTION_CONNECT).await?;
+        info!(
+            "Internet bypass {} for {name} requested by {:?}",
+            if enabled { "on" } else { "off" },
+            header.sender().map(|s| s.to_string())
+        );
+        self.manager.set_bypass(name, enabled).await
+    }
+
     async fn get_status(&self, name: &str) -> Result<String, SevpnError> {
         json(&self.manager.status(name).await?)
     }

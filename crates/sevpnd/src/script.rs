@@ -257,6 +257,49 @@ impl ScriptBackend {
         Ok(true)
     }
 
+    /// Apply the current lease again with another configuration (internet bypass on or off).
+    /// DNS that the new configuration no longer has is taken back.
+    pub async fn reapply(&self, conn: &Connection, iface: &str, state: &mut ScriptState, last_user: bool) -> Result<(), SevpnError> {
+        let method = std::mem::take(&mut state.dns_method);
+        self.apply_lease(conn, iface, state).await?;
+        if state.dns_method.is_empty() {
+            match method.as_str() {
+                "resolved" => self.revert_link(iface).await,
+                "file" if last_user => self.restore_resolv_conf(),
+                _ => {}
+            }
+            state.dns.clear();
+            state.search.clear();
+        }
+        Ok(())
+    }
+
+    /// Forget the DNS settings of the interface in systemd-resolved.
+    async fn revert_link(&self, iface: &str) {
+        if let Some(index) = self.netlink.link_index(iface).await {
+            let _ = self
+                .bus
+                .call_method(
+                    Some("org.freedesktop.resolve1"),
+                    "/org/freedesktop/resolve1",
+                    Some("org.freedesktop.resolve1.Manager"),
+                    "RevertLink",
+                    &(index as i32),
+                )
+                .await;
+            let _ = self
+                .bus
+                .call_method(
+                    Some("org.freedesktop.resolve1"),
+                    "/org/freedesktop/resolve1",
+                    Some("org.freedesktop.resolve1.Manager"),
+                    "FlushCaches",
+                    &(),
+                )
+                .await;
+        }
+    }
+
     async fn apply_lease(&self, conn: &Connection, iface: &str, state: &mut ScriptState) -> Result<(), SevpnError> {
         let lease = lease_path(&self.state_dir, iface);
         state.lease_mtime = mtime(&lease);
@@ -402,7 +445,10 @@ impl ScriptBackend {
         state.dns = dns.clone();
         state.search = search.clone();
         if dns.is_empty() {
-            warn!("No DNS servers for {iface}; DNS unchanged");
+            // Without DNS wanted (internet bypass) there is nothing to say.
+            if conn.use_dhcp_dns || !conn.dns_servers.is_empty() {
+                warn!("No DNS servers for {iface}; DNS unchanged");
+            }
         } else {
             state.dns_method = self.apply_dns(conn, iface, &dns, &search).await?;
         }
@@ -552,18 +598,7 @@ impl ScriptBackend {
             let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::SIGTERM);
         }
         self.remove_routes(state).await;
-        if let Some(index) = self.netlink.link_index(iface).await {
-            let _ = self
-                .bus
-                .call_method(
-                    Some("org.freedesktop.resolve1"),
-                    "/org/freedesktop/resolve1",
-                    Some("org.freedesktop.resolve1.Manager"),
-                    "RevertLink",
-                    &(index as i32),
-                )
-                .await;
-        }
+        self.revert_link(iface).await;
         self.netlink.flush_addresses(iface).await;
         for f in [
             lease_path(&self.state_dir, iface),

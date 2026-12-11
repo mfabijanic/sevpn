@@ -64,7 +64,7 @@ async fn netlink_dual_stack() {
     let r6 = nl.lookup("2001:db8:ffff::10".parse().unwrap()).await.unwrap();
     assert_eq!(r6.oif, "eth_t");
     assert_eq!(r6.gateway, Some("2001:db8:100::1".parse().unwrap()));
-    assert!(!nl.ipv6_default_via("vpn_t").await);
+    assert!(!nl.default_via("vpn_t", true).await);
 
     // Host routes /32 and /128 through the physical gateway.
     let host4 = TrackedRoute {
@@ -96,8 +96,63 @@ async fn netlink_dual_stack() {
         .await
         .unwrap();
     }
-    assert_eq!(nl.lookup("1.1.1.1".parse().unwrap()).await.unwrap().oif, "vpn_t");
-    assert!(nl.ipv6_default_via("vpn_t").await);
+    assert!(nl.default_via("vpn_t", false).await);
+    assert!(nl.default_via("vpn_t", true).await);
+    assert_eq!(nl.default_route_on("vpn_t", false).await, Some((Some("10.8.0.1".parse().unwrap()), 5)));
+    assert_eq!(nl.default_route_on("vpn_t", true).await, Some((Some("2001:db8:8::1".parse().unwrap()), 5)));
+
+    // NetworkManager's penalty (+20000) on the VPN default route: the halves of the address
+    // space through the VPN still win over the local default route.
+    for (dest, gw) in [("0.0.0.0", "10.8.0.1"), ("::", "2001:db8:8::1")] {
+        let route = |metric| TrackedRoute {
+            dest: dest.parse().unwrap(),
+            prefix: 0,
+            gateway: Some(gw.parse().unwrap()),
+            oif: "vpn_t".into(),
+            metric: Some(metric),
+        };
+        nl.replace_route(&route(20005)).await.unwrap();
+        nl.delete_route(&route(5)).await;
+    }
+    assert!(!nl.default_via("vpn_t", false).await);
+    assert_eq!(nl.default_route_on("vpn_t", false).await.map(|(_, m)| m), Some(20005));
+    let halves: Vec<TrackedRoute> = [
+        ("0.0.0.0", "10.8.0.1"),
+        ("128.0.0.0", "10.8.0.1"),
+        ("::", "2001:db8:8::1"),
+        ("8000::", "2001:db8:8::1"),
+    ]
+    .iter()
+    .map(|(dest, gw)| TrackedRoute {
+        dest: dest.parse().unwrap(),
+        prefix: 1,
+        gateway: Some(gw.parse().unwrap()),
+        oif: "vpn_t".into(),
+        metric: None,
+    })
+    .collect();
+    for r in &halves {
+        nl.replace_route(r).await.unwrap();
+    }
+    assert!(nl.default_via("vpn_t", false).await);
+    assert!(nl.default_via("vpn_t", true).await);
+    // The local default route is still found, for local networks.
+    assert_eq!(nl.physical_default(false).await.unwrap().oif, "eth_t");
+    for r in &halves {
+        nl.delete_route(r).await;
+    }
+    // Back to the normal metric for the rest of the test.
+    for (dest, gw) in [("0.0.0.0", "10.8.0.1"), ("::", "2001:db8:8::1")] {
+        let route = |metric| TrackedRoute {
+            dest: dest.parse().unwrap(),
+            prefix: 0,
+            gateway: Some(gw.parse().unwrap()),
+            oif: "vpn_t".into(),
+            metric: Some(metric),
+        };
+        nl.replace_route(&route(5)).await.unwrap();
+        nl.delete_route(&route(20005)).await;
+    }
     assert_eq!(nl.ipv6_router("vpn_t").await, Some("2001:db8:8::1".parse::<IpAddr>().unwrap()));
     // The server itself still goes through the physical interface.
     assert_eq!(nl.lookup("192.0.2.10".parse().unwrap()).await.unwrap().oif, "eth_t");

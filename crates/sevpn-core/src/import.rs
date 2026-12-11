@@ -148,6 +148,7 @@ pub fn from_legacy(text: &str) -> Result<Connection, ConfigError> {
         dns_search: list(&v, "VPN_DNS_SEARCH"),
         dns_default_route: yes(&one(&v, "DNS_DEFAULT_ROUTE"), true),
         killswitch: yes(&one(&v, "KILLSWITCH"), false),
+        allow_bypass: d.allow_bypass,
         retry_count: num(&one(&v, "VPN_RETRY_COUNT"), d.retry_count),
         retry_interval: num(&one(&v, "VPN_RETRY_INTERVAL"), d.retry_interval),
     };

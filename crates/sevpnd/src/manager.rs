@@ -1,7 +1,7 @@
 //! Connection manager: configuration, connect/disconnect flow, monitoring.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sevpn_core::api::{
     ConnState, ConnectionSummary, ErrorCode, ErrorInfo, NetInfo, SessionInfo, SevpnError, Status,
 };
-use sevpn_core::config::{Connection, network_address, parse_cidr, valid_connection_name};
+use sevpn_core::config::{Connection, RouteMode, network_address, parse_cidr, valid_connection_name};
 use sevpn_core::{import, vpncmd};
 use tokio::task::AbortHandle;
 use tracing::{error, info, warn};
@@ -52,6 +52,13 @@ pub struct Persisted {
     /// Local networks let through by the kill switch and the IPv6 leak protection.
     #[serde(default)]
     pub local_nets: Vec<LocalNet>,
+    /// Internet bypass: the network configuration is `Connection::bypassed()`.
+    #[serde(default)]
+    pub bypass: bool,
+    /// Halves of the address space (0.0.0.0/1 and 128.0.0.0/1, ::/1 and 8000::/1) through the
+    /// VPN while NetworkManager penalizes the VPN default route, see `update_default_pins`.
+    #[serde(default)]
+    pub pinned_routes: Vec<TrackedRoute>,
     pub connected_since: Option<u64>,
 }
 
@@ -432,13 +439,27 @@ impl Manager {
                 Some(e) => warn!("{name}: {} ({:?}: {})", state.as_str(), e.code, e.param),
                 None => info!("{name}: {}", state.as_str()),
             }
-            if let Some(em) = self.emitter.get() {
-                let (code, param) = error
-                    .map(|e| (e.code.as_str().to_string(), e.param))
-                    .unwrap_or_default();
-                let _ = service::Service::state_changed(em, name, state.as_str(), &code, &param).await;
-            }
+            self.emit(name).await;
         }
+    }
+
+    /// Send `StateChanged` with the current state, so clients refresh.
+    async fn emit(&self, name: &str) {
+        let Some(em) = self.emitter.get() else { return };
+        let (state, error) = {
+            let rt = self.runtimes.lock().unwrap();
+            rt.get(name).map(|r| (r.state, r.error.clone())).unwrap_or_default()
+        };
+        let (code, param) = error
+            .map(|e| (e.code.as_str().to_string(), e.param))
+            .unwrap_or_default();
+        let _ = service::Service::state_changed(em, name, state.as_str(), &code, &param).await;
+    }
+
+    /// The configuration the network backend applies: with the internet bypass on, the one
+    /// without the VPN default route and DNS.
+    fn effective(&self, name: &str, conn: &Connection) -> Connection {
+        if self.persisted(name).bypass { conn.bypassed() } else { conn.clone() }
     }
 
     fn with_persisted<R>(&self, name: &str, f: impl FnOnce(&mut Persisted) -> R) -> R {
@@ -660,6 +681,7 @@ impl Manager {
         self.backend_up(name, conn, &iface).await?;
 
         // 7. Local networks outside the VPN, IPv6 leak protection.
+        self.update_default_pins(name, conn, &iface).await;
         self.update_local_access(name, conn, &iface).await;
         self.update_leak_protection(name, conn, &iface).await;
         Ok(())
@@ -769,15 +791,65 @@ impl Manager {
         }
     }
 
+    /// Keep internet traffic in the VPN while NetworkManager penalizes the VPN default route.
+    ///
+    /// When NM's connectivity check fails on the VPN interface (the check URL is blocked, or
+    /// the interface had no default route during the internet bypass), NM adds 20000 to the
+    /// metric of its default route until a check succeeds. The local default route then wins
+    /// and internet traffic leaves outside the VPN. Two routes for the halves of the address
+    /// space through the VPN gateway win over any default route, whatever its metric.
+    async fn update_default_pins(&self, name: &str, conn: &Connection, iface: &str) {
+        let p = self.persisted(name);
+        let mut wanted = Vec::new();
+        if matches!(self.backend, Backend::Nm(_)) && !p.bypass {
+            for ipv6 in [false, true] {
+                let Some((gateway, metric)) = self.netlink.default_route_on(iface, ipv6).await else { continue };
+                if metric <= conn.default_metric {
+                    continue;
+                }
+                let halves: [(IpAddr, u8); 2] = if ipv6 {
+                    [("::".parse().unwrap(), 1), ("8000::".parse().unwrap(), 1)]
+                } else {
+                    [("0.0.0.0".parse().unwrap(), 1), ("128.0.0.0".parse().unwrap(), 1)]
+                };
+                for (dest, prefix) in halves {
+                    wanted.push(TrackedRoute { dest, prefix, gateway, oif: iface.to_string(), metric: None });
+                }
+            }
+        }
+        if wanted == p.pinned_routes {
+            return;
+        }
+        for r in p.pinned_routes.iter().filter(|r| !wanted.contains(r)) {
+            self.netlink.delete_route(r).await;
+        }
+        let mut applied = Vec::new();
+        for r in wanted {
+            match self.netlink.replace_route(&r).await {
+                Ok(()) => applied.push(r),
+                Err(e) => warn!("{name}: route {r}: {e}"),
+            }
+        }
+        if applied.is_empty() {
+            info!("{name}: VPN default route metric is normal again");
+        } else {
+            warn!(
+                "{name}: NetworkManager penalizes the VPN default route (failed connectivity check); \
+                 keeping internet traffic in the VPN with {}",
+                applied.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(", ")
+            );
+            if let Backend::Nm(nm) = &self.backend {
+                nm.check_connectivity();
+            }
+        }
+        self.with_persisted(name, |p| p.pinned_routes = applied);
+    }
+
     /// Block IPv6 outside the VPN while the IPv4 default route goes through the VPN
     /// ("all traffic through the VPN"); called after configuration and by the monitor.
     async fn update_leak_protection(&self, name: &str, conn: &Connection, iface: &str) {
         let p = self.persisted(name);
-        let full_tunnel = self
-            .netlink
-            .lookup(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)))
-            .await
-            .is_some_and(|r| r.oif == iface);
+        let full_tunnel = self.netlink.default_via(iface, false).await;
         let want = conn.block_ipv6_leak && full_tunnel;
         if want == p.ipv6_leak {
             return;
@@ -808,6 +880,7 @@ impl Manager {
     }
 
     async fn backend_up(&self, name: &str, conn: &Connection, iface: &str) -> Result<(), SevpnError> {
+        let conn = &self.effective(name, conn);
         match &self.backend {
             Backend::Nm(nm) => {
                 let st = nm.up(name, conn, iface).await?;
@@ -843,6 +916,7 @@ impl Manager {
     }
 
     async fn backend_is_up(&self, name: &str, conn: &Connection, iface: &str) -> bool {
+        let conn = &self.effective(name, conn);
         match &self.backend {
             Backend::Nm(nm) => nm.is_up(iface).await,
             Backend::Script(sb) => {
@@ -853,6 +927,26 @@ impl Manager {
                 };
                 self.with_persisted(name, |p| p.script = Some(st));
                 ok
+            }
+        }
+    }
+
+    /// Apply the effective configuration to the connected interface in place.
+    async fn backend_reapply(&self, name: &str, conn: &Connection, iface: &str) -> Result<(), SevpnError> {
+        let conn = &self.effective(name, conn);
+        match &self.backend {
+            Backend::Nm(nm) => nm.reapply(name, conn, iface).await,
+            Backend::Script(sb) => {
+                let mut st = self.persisted(name).script.unwrap_or_default();
+                let others = self
+                    .runtimes
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(n, r)| n != name && r.persisted.script.is_some());
+                let res = sb.reapply(conn, iface, &mut st, !others).await;
+                self.with_persisted(name, |p| p.script = Some(st));
+                res
             }
         }
     }
@@ -890,7 +984,7 @@ impl Manager {
         for r in &p.host_routes {
             self.netlink.delete_route(r).await;
         }
-        for r in &p.local_routes {
+        for r in p.local_routes.iter().chain(&p.pinned_routes) {
             self.netlink.delete_route(r).await;
         }
         if !hold && (p.killswitch || conn.killswitch) {
@@ -929,6 +1023,60 @@ impl Manager {
         Ok(())
     }
 
+    /// Internet bypass on or off: internet traffic and DNS outside the VPN while the VPN stays
+    /// up. Never with the kill switch, only where the connection allows it.
+    pub async fn set_bypass(&self, name: &str, enabled: bool) -> Result<(), SevpnError> {
+        let conn = self.load(name)?;
+        let lock = self.lock_for(name);
+        let _guard = lock.lock().await;
+        if enabled {
+            if conn.killswitch {
+                return Err(err(ErrorCode::BypassNotAllowed, "killswitch"));
+            }
+            if !conn.allow_bypass {
+                return Err(err(ErrorCode::BypassNotAllowed, "disabled"));
+            }
+            if self.state_of(name) != ConnState::Connected {
+                return Err(err(ErrorCode::BypassNotAllowed, "not_connected"));
+            }
+        }
+        if self.persisted(name).bypass == enabled {
+            return Ok(());
+        }
+        self.apply_bypass(name, &conn, enabled).await
+    }
+
+    /// Switch the bypass and apply it; on failure the previous configuration is restored.
+    async fn apply_bypass(&self, name: &str, conn: &Connection, enabled: bool) -> Result<(), SevpnError> {
+        let iface = conn.interface();
+        self.with_persisted(name, |p| p.bypass = enabled);
+        if let Err(e) = self.backend_reapply(name, conn, &iface).await {
+            warn!("{name}: internet bypass {}: {e:?}", if enabled { "on" } else { "off" });
+            self.with_persisted(name, |p| p.bypass = !enabled);
+            let _ = self.backend_reapply(name, conn, &iface).await;
+            return Err(e);
+        }
+        if enabled {
+            warn!("{name}: internet bypass on: internet traffic and DNS go outside the VPN");
+        } else {
+            info!("{name}: internet bypass off: internet traffic and DNS through the VPN again");
+            // The default route comes back with the renewed lease.
+            if conn.route_mode != RouteMode::Split {
+                for _ in 0..20 {
+                    if self.netlink.default_route_on(&iface, false).await.is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+        }
+        self.update_default_pins(name, conn, &iface).await;
+        self.update_local_access(name, conn, &iface).await;
+        self.update_leak_protection(name, conn, &iface).await;
+        self.emit(name).await;
+        Ok(())
+    }
+
     fn update_session(&self, name: &str, items: std::collections::BTreeMap<String, String>) {
         if let Some(r) = self.runtimes.lock().unwrap().get_mut(name) {
             r.session = vpncmd::session_info(items);
@@ -955,6 +1103,8 @@ impl Manager {
                     state: r.map(|r| r.state).unwrap_or_default(),
                     error: r.and_then(|r| r.error.clone()),
                     killswitch_held: r.is_some_and(|r| r.persisted.killswitch_held),
+                    bypass_allowed: conn.allow_bypass,
+                    bypass: r.is_some_and(|r| r.persisted.bypass),
                     name,
                 })
             })
@@ -987,6 +1137,7 @@ impl Manager {
             killswitch: p.killswitch,
             killswitch_held: p.killswitch_held,
             ipv6_leak_blocked: p.ipv6_leak,
+            bypass: p.bypass,
         })
     }
 
@@ -1039,6 +1190,7 @@ impl Manager {
         }
         let _ = writeln!(o, "server: {}:{} hub {} (account {})", conn.server, conn.port, conn.hub, conn.account_name(name));
         let _ = writeln!(o, "interface: {iface}, route mode: {:?}, kill switch: {}", conn.route_mode, conn.killswitch);
+        let _ = writeln!(o, "internet bypass: {} (allowed: {})", p.bypass, conn.bypass_allowed());
         let _ = writeln!(
             o,
             "ipv6: {:?}, block ipv6 leak: {} (active: {}{})",
@@ -1088,7 +1240,8 @@ impl Manager {
         for r in self.netlink.routes_via(&iface).await {
             let _ = writeln!(o, "  {r}");
         }
-        let _ = writeln!(o, "ipv6 internet via {iface}: {}", if self.netlink.ipv6_default_via(&iface).await { "yes" } else { "no" });
+        let _ = writeln!(o, "internet via {iface}: {}", if self.netlink.default_via(&iface, false).await { "yes" } else { "no" });
+        let _ = writeln!(o, "ipv6 internet via {iface}: {}", if self.netlink.default_via(&iface, true).await { "yes" } else { "no" });
         let _ = writeln!(o, "ipv6 router: {}", self.netlink.ipv6_router(&iface).await.map(|r| r.to_string()).unwrap_or("-".into()));
         for key in ["disable_ipv6", "accept_ra", "autoconf"] {
             let v = std::fs::read_to_string(format!("/proc/sys/net/ipv6/conf/{iface}/{key}")).unwrap_or_default();
@@ -1097,6 +1250,12 @@ impl Manager {
         let _ = writeln!(o, "host routes to the VPN server:");
         for r in &p.host_routes {
             let _ = writeln!(o, "  {r}");
+        }
+        if !p.pinned_routes.is_empty() {
+            let _ = writeln!(o, "VPN default route penalized by NetworkManager; internet kept in the VPN by:");
+            for r in &p.pinned_routes {
+                let _ = writeln!(o, "  {r}");
+            }
         }
 
         let _ = writeln!(o, "local networks outside the VPN: {}", if conn.allow_lan { "allowed" } else { "no" });
@@ -1182,6 +1341,10 @@ impl Manager {
             if established && self.backend_is_up(&name, &conn, &p.interface).await {
                 info!("{name}: still connected, taking over");
                 self.with_persisted(&name, |p| p.killswitch_held = false);
+                if p.bypass {
+                    // The bypass does not outlive the daemon.
+                    let _ = self.apply_bypass(&name, &conn, false).await;
+                }
                 self.set_state(&name, ConnState::Connected, None).await;
             } else {
                 info!("{name}: cleaning up after previous run");
@@ -1231,6 +1394,23 @@ impl Manager {
                     }
                     return;
                 }
+                // The bypass ends when the VPN came back after a drop, or when the
+                // configuration no longer allows it (e.g. the kill switch was switched on).
+                if self.persisted(name).bypass && (state == ConnState::Reconnecting || !conn.bypass_allowed()) {
+                    info!("{name}: ending the internet bypass");
+                    if self.apply_bypass(name, &conn, false).await.is_err() {
+                        // Applied again from scratch below.
+                        self.with_persisted(name, |p| {
+                            p.bypass = false;
+                            if let Some(st) = p.script.as_mut() {
+                                st.lease_mtime = None;
+                            }
+                        });
+                        if let Backend::Nm(_) = self.backend {
+                            self.backend_down(name, &iface).await;
+                        }
+                    }
+                }
                 if !self.backend_is_up(name, &conn, &iface).await {
                     info!("{name}: re-applying network configuration");
                     if !self.netlink.link_exists(&iface).await {
@@ -1244,6 +1424,7 @@ impl Manager {
                         return;
                     }
                 }
+                self.update_default_pins(name, &conn, &iface).await;
                 self.update_local_access(name, &conn, &iface).await;
                 self.update_leak_protection(name, &conn, &iface).await;
                 if state != ConnState::Connected {
@@ -1345,7 +1526,12 @@ mod tests {
         let old = r#"{"interface":"vpn_x","account":"x","server_ips":[],"host_routes":[],
             "nm":null,"script":null,"killswitch":true,"connected_since":5}"#;
         let p: Persisted = serde_json::from_str(old).unwrap();
-        assert!(p.keeps_killswitch() && !p.killswitch_held);
+        assert!(p.keeps_killswitch() && !p.killswitch_held && !p.bypass);
+    }
+
+    #[test]
+    fn bypass_ends_with_the_connection() {
+        assert!(!Persisted { bypass: true, ..up() }.held().bypass);
     }
 
     #[test]

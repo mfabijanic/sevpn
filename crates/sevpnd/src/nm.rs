@@ -34,6 +34,8 @@ pub trait NetworkManager {
 
     fn deactivate_connection(&self, active_connection: &ObjectPath<'_>) -> zbus::Result<()>;
 
+    fn check_connectivity(&self) -> zbus::Result<u32>;
+
     #[zbus(property)]
     fn version(&self) -> zbus::Result<String>;
 }
@@ -55,6 +57,16 @@ pub trait Device {
     fn ip6_config(&self) -> zbus::Result<OwnedObjectPath>;
     #[zbus(property)]
     fn active_connection(&self) -> zbus::Result<OwnedObjectPath>;
+
+    #[allow(clippy::type_complexity)]
+    fn get_applied_connection(&self, flags: u32) -> zbus::Result<(HashMap<String, HashMap<String, OwnedVariant>>, u64)>;
+
+    fn reapply(
+        &self,
+        connection: HashMap<&str, HashMap<&str, Variant<'_>>>,
+        version_id: u64,
+        flags: u32,
+    ) -> zbus::Result<()>;
 }
 
 #[zbus::proxy(
@@ -338,6 +350,46 @@ impl NmBackend {
         Err(net_err(last_err))
     }
 
+    /// Change the IP configuration of the active profile in place (internet bypass on or
+    /// off): NM drops or restores the default route and DNS. NM renews the DHCP lease, which
+    /// keeps the address.
+    pub async fn reapply(&self, name: &str, conn: &Connection, iface: &str) -> Result<(), SevpnError> {
+        let device = self.device(iface).await.map_err(net_err)?;
+        let (applied, version) = device.get_applied_connection(0).await.map_err(net_err)?;
+        // The IP sections do not depend on the profile type.
+        let mut wanted = Self::settings(name, conn, iface, NmConnectionType::Tun);
+        let mut settings: HashMap<&str, HashMap<&str, Variant<'_>>> = HashMap::new();
+        for (section, values) in &applied {
+            if section == "ipv4" || section == "ipv6" {
+                continue;
+            }
+            let mut copy = HashMap::new();
+            for (k, v) in values {
+                copy.insert(k.as_str(), Variant::try_clone(v).map_err(net_err)?);
+            }
+            settings.insert(section.as_str(), copy);
+        }
+        for section in ["ipv4", "ipv6"] {
+            if let Some(values) = wanted.remove(section) {
+                settings.insert(section, values);
+            }
+        }
+        device.reapply(settings, version, 0).await.map_err(net_err)?;
+        info!("NetworkManager reapplied the IP configuration of {iface}");
+        Ok(())
+    }
+
+    /// Ask NM to check connectivity now, in the background: after a failed check NM adds a
+    /// penalty to the default route metric until a check succeeds.
+    pub fn check_connectivity(&self) {
+        let conn = self.conn.clone();
+        tokio::spawn(async move {
+            if let Ok(nm) = NetworkManagerProxy::new(&conn).await {
+                let _ = nm.check_connectivity().await;
+            }
+        });
+    }
+
     /// Is the profile still active on the interface?
     pub async fn is_up(&self, iface: &str) -> bool {
         match self.device(iface).await {
@@ -539,5 +591,20 @@ mod tests {
         assert!(get(&s, "ipv6", "dns").is_none());
         assert_eq!(get(&s, "ipv4", "never-default"), Some(&Variant::from(true)));
         assert_eq!(get(&s, "connection", "type"), Some(&Variant::from("generic")));
+    }
+
+    #[test]
+    fn bypassed() {
+        let c = conn().bypassed();
+        let s = NmBackend::settings("example", &c, "vpn_example", NmConnectionType::Tun);
+        for family in ["ipv4", "ipv6"] {
+            assert_eq!(get(&s, family, "never-default"), Some(&Variant::from(true)));
+            assert_eq!(get(&s, family, "ignore-auto-dns"), Some(&Variant::from(true)));
+            assert!(get(&s, family, "dns").is_none());
+            assert!(get(&s, family, "dns-search").is_none());
+            assert!(get(&s, family, "dns-priority").is_none());
+            // The VPN networks stay.
+            assert!(get(&s, family, "route-data").is_some());
+        }
     }
 }

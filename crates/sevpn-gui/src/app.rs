@@ -48,6 +48,8 @@ pub enum AppMsg {
     SetPassword(String, String),
     /// Lift a held kill switch.
     Unblock,
+    /// Internet bypass on or off.
+    SetBypass(String, bool),
     DeleteSelected,
     Delete(String),
     DiagnoseSelected,
@@ -137,6 +139,13 @@ impl App {
         self.connections.iter().find(|c| c.killswitch_held && !c.state.is_active())
     }
 
+    /// The kill switch of the selected connection is on (no internet bypass then).
+    fn killswitch_on(&self) -> bool {
+        self.status
+            .as_ref()
+            .is_some_and(|s| s.killswitch && Some(&s.name) == self.selected.as_ref())
+    }
+
     fn summary_field(&self, f: impl Fn(&ConnectionSummary) -> String) -> String {
         self.current().map(f).unwrap_or_default()
     }
@@ -150,6 +159,8 @@ impl App {
                 .title(&c.name)
                 .subtitle(if c.killswitch_held && !c.state.is_active() {
                     format!("{} · {}", c.state.label(), t!("label.killswitch_held"))
+                } else if c.bypass {
+                    format!("{} · {}", c.state.label(), t!("label.bypass_on"))
                 } else {
                     format!("{} · {}", c.state.label(), c.server)
                 })
@@ -399,6 +410,27 @@ impl Component for App {
                                                     set_title: &t!("label.state"),
                                                     #[watch]
                                                     set_subtitle: &model.summary_field(|c| c.state.label()),
+                                                },
+                                                adw::SwitchRow {
+                                                    set_title: &t!("gui.bypass"),
+                                                    #[watch]
+                                                    set_subtitle: &if model.killswitch_on() {
+                                                        t!("gui.bypass_killswitch_hint")
+                                                    } else {
+                                                        t!("gui.bypass_hint")
+                                                    },
+                                                    #[watch]
+                                                    set_visible: model.current().is_some_and(|c| {
+                                                        c.state == ConnState::Connected && (c.bypass_allowed || c.bypass)
+                                                    }),
+                                                    #[watch]
+                                                    set_sensitive: !model.killswitch_on() || model.current().is_some_and(|c| c.bypass),
+                                                    #[watch]
+                                                    set_active: model.current().is_some_and(|c| c.bypass),
+                                                    connect_active_notify[sender] => move |row| {
+                                                        // Empty name: the selected connection.
+                                                        sender.input(AppMsg::SetBypass(String::new(), row.is_active()));
+                                                    },
                                                 },
                                                 adw::ActionRow {
                                                     add_css_class: "property",
@@ -760,6 +792,36 @@ impl Component for App {
                 if let Some(c) = self.held() {
                     sender.input(AppMsg::Disconnect(c.name.clone()));
                 }
+            }
+            AppMsg::SetBypass(name, on) => {
+                // From the window: the selected connection.
+                let name = if name.is_empty() { self.selected.clone().unwrap_or_default() } else { name };
+                let Some(c) = self.connections.iter_mut().find(|c| c.name == name) else { return };
+                // The switch also reports values set from the model.
+                if c.bypass == on {
+                    return;
+                }
+                c.bypass = on;
+                let visible = root.is_visible();
+                sender.oneshot_command(async move {
+                    let r = client::call(|p| {
+                        let name = name.clone();
+                        async move { p.set_bypass(&name, on).await }
+                    })
+                    .await;
+                    CmdOut::Done(r.map(|_| {
+                        let text = if on {
+                            t!("gui.bypass_on", name = name)
+                        } else {
+                            t!("gui.bypass_off", name = name)
+                        }
+                        .into_owned();
+                        if !visible {
+                            notify(text.clone(), String::new());
+                        }
+                        Some(text)
+                    }))
+                });
             }
             AppMsg::DeleteSelected => {
                 if let Some(name) = self.selected.clone() {

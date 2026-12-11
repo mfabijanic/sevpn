@@ -1,6 +1,6 @@
 //! Tray icon (StatusNotifierItem) through ksni.
 
-use ksni::menu::{StandardItem, SubMenu};
+use ksni::menu::{CheckmarkItem, StandardItem, SubMenu};
 use ksni::{MenuItem, ToolTip, TrayMethods};
 use rust_i18n::t;
 use sevpn_core::api::{ConnState, ConnectionSummary};
@@ -61,7 +61,13 @@ impl ksni::Tray for Tray {
         let description = self
             .connections
             .iter()
-            .map(|c| format!("{}: {}", c.name, c.state.label()))
+            .map(|c| {
+                if c.bypass {
+                    format!("{}: {} · {}", c.name, c.state.label(), t!("label.bypass_on"))
+                } else {
+                    format!("{}: {}", c.name, c.state.label())
+                }
+            })
             .collect::<Vec<_>>()
             .join("\n");
         ToolTip {
@@ -90,6 +96,21 @@ impl ksni::Tray for Tray {
                         label: t!("gui.killswitch_unblock").into_owned(),
                         activate: Box::new(move |this: &mut Self| {
                             this.sender.emit(AppMsg::Disconnect(name.clone()));
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+            if c.state == ConnState::Connected && (c.bypass_allowed || c.bypass) {
+                let name = c.name.clone();
+                let on = c.bypass;
+                submenu.push(
+                    CheckmarkItem {
+                        label: t!("gui.bypass").into_owned(),
+                        checked: on,
+                        activate: Box::new(move |this: &mut Self| {
+                            this.sender.emit(AppMsg::SetBypass(name.clone(), !on));
                         }),
                         ..Default::default()
                     }

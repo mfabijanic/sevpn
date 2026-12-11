@@ -162,6 +162,13 @@ pub fn connection_editor(parent: &impl IsA<gtk::Widget>, name: Option<String>, c
     let dns_default = switch(&t!("gui.field_dns_default_route"), None, conn.dns_default_route);
 
     let killswitch = switch(&t!("gui.field_killswitch"), Some(&t!("gui.field_killswitch_hint")), conn.killswitch);
+    let allow_bypass = switch(&t!("gui.field_allow_bypass"), Some(&t!("gui.field_allow_bypass_hint")), conn.allow_bypass);
+    // Never together with the kill switch.
+    allow_bypass.set_sensitive(!conn.killswitch);
+    {
+        let bypass = allow_bypass.clone();
+        killswitch.connect_active_notify(move |row| bypass.set_sensitive(!row.is_active()));
+    }
     let connect_timeout = spin(&t!("gui.field_connect_timeout"), f64::from(conn.connect_timeout), 5.0, 600.0);
     let dhcp_timeout = spin(&t!("gui.field_dhcp_timeout"), f64::from(conn.dhcp_timeout), 5.0, 600.0);
     let retry_count = spin(&t!("gui.field_retry_count"), f64::from(conn.retry_count), 0.0, 9999.0);
@@ -216,6 +223,7 @@ pub fn connection_editor(parent: &impl IsA<gtk::Widget>, name: Option<String>, c
         &t!("gui.group_advanced"),
         &[
             killswitch.upcast_ref(),
+            allow_bypass.upcast_ref(),
             connect_timeout.upcast_ref(),
             dhcp_timeout.upcast_ref(),
             retry_count.upcast_ref(),
@@ -256,6 +264,7 @@ pub fn connection_editor(parent: &impl IsA<gtk::Widget>, name: Option<String>, c
             dns_search: split_list(&dns_search.text()),
             dns_default_route: dns_default.is_active(),
             killswitch: killswitch.is_active(),
+            allow_bypass: allow_bypass.is_active(),
             connect_timeout: connect_timeout.value() as u32,
             dhcp_timeout: dhcp_timeout.value() as u32,
             retry_count: retry_count.value() as u32,

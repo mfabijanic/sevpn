@@ -10,7 +10,7 @@ Project.
   on the `vpn_<nic>` interface. Without NetworkManager it falls back to dhclient with
   systemd-resolved or resolv.conf.
 - **sevpnctl** – command line tool: `list`, `up`, `down`, `status`, `watch`, `diag`, `log`,
-  `import-vpn`, `import-legacy`, `password`. Tab completion in bash needs the
+  `import-vpn`, `import-legacy`, `password`, `bypass`. Tab completion in bash needs the
   `bash-completion` package.
 - **sevpn-gui** – GTK 4 / libadwaita window and tray icon (StatusNotifierItem).
 
@@ -97,6 +97,35 @@ the server has moved, unblock first and connect again.
 
 Forwarded traffic, such as that of containers and virtual machines, is not blocked.
 
+## Internet bypass
+
+The internet bypass is a temporary split tunnel. Internet traffic and DNS go out through the
+local network (Wi-Fi or Ethernet), as they did before connecting. The VPN stays connected, and
+the networks it routes (pushed routes and `routes`) stay reachable through it. Switch it on with
+**Internet bypass** on the connection page or in the tray menu, or on the command line:
+
+```sh
+sevpnctl -c my bypass on
+sevpnctl -c my bypass off
+```
+
+While the bypass is on, the VPN's default route and DNS settings are removed. The local default
+route then carries internet traffic, and local DNS servers resolve all names, including internal
+ones. Connections opened before the switch that used the VPN address break, and applications
+reconnect.
+
+The bypass is off by default and has these limits:
+
+- **The connection must allow it.** A connection allows the bypass only with
+  `allow_bypass = true` ("Allow internet bypass" in the connection editor; changing it needs
+  the administrator password). Allow it only where company policy permits internet access and
+  external DNS outside the VPN. With the bypass on, the company's DNS and firewall no longer
+  see or filter that traffic, so it is also a way for data to leave.
+- **Never with the kill switch.** The service refuses the bypass while the kill switch is on.
+  The bypass also ends when the kill switch is switched on.
+- **It does not last.** It is never saved. It ends when you disconnect, when the VPN drops and
+  reconnects, and when the `sevpnd` service restarts.
+
 ## IPv6
 
 - **IPv6 mode `auto` (default).** Like the Windows client, the VPN interface takes IPv6
@@ -117,6 +146,12 @@ Forwarded traffic, such as that of containers and virtual machines, is not block
   certificate, which is off by default. Without it, someone who controls the network can pose as
   the VPN server. With RADIUS / NT domain authentication they can then read your password. You can
   turn it on with `vpncmd` (`AccountServerCertEnable`).
+- **NetworkManager connectivity check.** When NetworkManager's connectivity check fails on the
+  VPN interface, NetworkManager adds 20000 to the metric of the VPN default route, and internet
+  traffic would leave through the local network. This happens when the network blocks the
+  check URL, and for a short time after the internet bypass. sevpn then keeps internet traffic
+  in the VPN with the routes `0.0.0.0/1` and `128.0.0.0/1` (`::/1` and `8000::/1` for IPv6),
+  until the metric is normal again. `sevpnctl diag` shows them.
 - **Other local users.** Any user of the computer can list the connections and their status
   (server, hub, user name, addresses). Passwords are stored by the SoftEther VPN Client and are
   never shown.

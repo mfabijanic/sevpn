@@ -29,6 +29,7 @@ pub enum ErrorCode {
     NoDhcpClient,
     Busy,
     ImportFailed,
+    BypassNotAllowed,
     Failed,
 }
 
@@ -52,6 +53,7 @@ impl ErrorCode {
             ErrorCode::NoDhcpClient => "no_dhcp_client",
             ErrorCode::Busy => "busy",
             ErrorCode::ImportFailed => "import_failed",
+            ErrorCode::BypassNotAllowed => "bypass_not_allowed",
             ErrorCode::Failed => "failed",
         }
     }
@@ -90,6 +92,7 @@ pub enum SevpnError {
     NoDhcpClient(String),
     Busy(String),
     ImportFailed(String),
+    BypassNotAllowed(String),
     Failed(String),
 }
 
@@ -114,6 +117,7 @@ impl SevpnError {
             ErrorCode::NoDhcpClient => SevpnError::NoDhcpClient(p),
             ErrorCode::Busy => SevpnError::Busy(p),
             ErrorCode::ImportFailed => SevpnError::ImportFailed(p),
+            ErrorCode::BypassNotAllowed => SevpnError::BypassNotAllowed(p),
             ErrorCode::Failed => SevpnError::Failed(p),
         }
     }
@@ -140,6 +144,7 @@ impl SevpnError {
             NoDhcpClient(p) => (ErrorCode::NoDhcpClient, p.clone()),
             Busy(p) => (ErrorCode::Busy, p.clone()),
             ImportFailed(p) => (ErrorCode::ImportFailed, p.clone()),
+            BypassNotAllowed(p) => (ErrorCode::BypassNotAllowed, p.clone()),
             Failed(p) => (ErrorCode::Failed, p.clone()),
         }
     }
@@ -248,6 +253,13 @@ pub struct ConnectionSummary {
     /// The VPN is down and the kill switch still blocks traffic; `Disconnect` lifts it.
     #[serde(default)]
     pub killswitch_held: bool,
+    /// The connection allows the internet bypass (`allow_bypass`; still not with the kill
+    /// switch, see [`Status::killswitch`]).
+    #[serde(default)]
+    pub bypass_allowed: bool,
+    /// The internet bypass is on.
+    #[serde(default)]
+    pub bypass: bool,
 }
 
 /// SoftEther session information (from `AccountStatusGet`).
@@ -296,6 +308,9 @@ pub struct Status {
     /// IPv6 outside the VPN is blocked (all traffic through a VPN without IPv6).
     #[serde(default)]
     pub ipv6_leak_blocked: bool,
+    /// Internet traffic and DNS go outside the VPN for now; the VPN networks stay.
+    #[serde(default)]
+    pub bypass: bool,
 }
 
 /// Client side proxy of the daemon.
@@ -319,6 +334,8 @@ pub trait Manager1 {
     fn set_password(&self, name: &str, password: &str) -> Result<(), SevpnError>;
     fn connect(&self, name: &str) -> Result<(), SevpnError>;
     fn disconnect(&self, name: &str) -> Result<(), SevpnError>;
+    /// Switch the internet bypass of a connected connection on or off.
+    fn set_bypass(&self, name: &str, enabled: bool) -> Result<(), SevpnError>;
     /// JSON [`Status`].
     fn get_status(&self, name: &str) -> Result<String, SevpnError>;
     fn get_log(&self, name: &str, lines: u32) -> Result<String, SevpnError>;
