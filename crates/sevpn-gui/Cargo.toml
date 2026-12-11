@@ -36,7 +36,7 @@ the VPN interface are configured by NetworkManager."""
 section = "net"
 priority = "optional"
 depends = "libc6, libgtk-4-1 (>= 4.16), libadwaita-1-0 (>= 1.6), dbus, polkitd"
-recommends = "network-manager, nftables"
+recommends = "network-manager, nftables, bash-completion"
 suggests = "softether-vpnclient, isc-dhcp-client"
 maintainer-scripts = "../../packaging/debian/"
 systemd-units = { unit-scripts = "../../data/systemd", unit-name = "sevpnd", enable = false, start = false, restart-after-upgrade = false, stop-on-upgrade = false }
@@ -49,6 +49,7 @@ assets = [
     ["../../data/polkit/net.sevpn.policy", "usr/share/polkit-1/actions/", "644"],
     ["../../data/net.sevpn.Client.desktop", "usr/share/applications/", "644"],
     ["../../data/icons/hicolor/scalable/apps/*.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    ["../../data/bash-completion/sevpnctl", "usr/share/bash-completion/completions/", "644"],
     ["../../data/daemon.toml.example", "usr/share/doc/sevpn/", "644"],
 ]
 
@@ -83,6 +84,7 @@ assets = [
     { source = "../../data/polkit/net.sevpn.policy", dest = "/usr/share/polkit-1/actions/net.sevpn.policy", mode = "644" },
     { source = "../../data/net.sevpn.Client.desktop", dest = "/usr/share/applications/net.sevpn.Client.desktop", mode = "644" },
     { source = "../../data/icons/hicolor/scalable/apps/*.svg", dest = "/usr/share/icons/hicolor/scalable/apps/", mode = "644" },
+    { source = "../../data/bash-completion/sevpnctl", dest = "/usr/share/bash-completion/completions/sevpnctl", mode = "644" },
     { source = "../../data/daemon.toml.example", dest = "/usr/share/doc/sevpn/daemon.toml.example", mode = "644", doc = true },
     { source = "../../LICENSE", dest = "/usr/share/licenses/sevpn/LICENSE", mode = "644", doc = true },
 ]
@@ -96,3 +98,4 @@ polkit = "*"
 [package.metadata.generate-rpm.recommends]
 NetworkManager = "*"
 nftables = "*"
+bash-completion = "*"

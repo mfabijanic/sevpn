@@ -1,0 +1,84 @@
+# bash completion for sevpnctl                             -*- shell-script -*-
+#
+# Commands and options mirror crates/sevpnctl/src/main.rs; its tests fail when they differ.
+
+_sevpnctl() {
+    local cur=${COMP_WORDS[COMP_CWORD]} prev='' cmd='' positional=0 i word
+    local commands='list monitor up down status watch diag log show save delete
+        import-vpn import-legacy password help'
+    local opts='-c --connection --lang -h --help'
+    COMPREPLY=()
+
+    # Bash splits --option=value into three words.
+    [[ $cur == '=' ]] && cur=''
+
+    for ((i = 1; i < COMP_CWORD; i++)); do
+        word=${COMP_WORDS[i]}
+        [[ $word == '=' ]] && continue
+        case $prev in
+            -c | --connection | --lang | --name | -n)
+                # $word is the value of $prev.
+                prev=''
+                continue
+                ;;
+        esac
+        prev=$word
+        if [[ $word == -* ]]; then
+            continue
+        elif [[ -z $cmd ]]; then
+            cmd=$word
+        else
+            positional=$((positional + 1))
+        fi
+    done
+
+    # Option values
+    case $prev in
+        -c | --connection)
+            # Also asked when the daemon is down: do not keep the shell waiting.
+            mapfile -t COMPREPLY < <(compgen -W \
+                "$(timeout 2 sevpnctl list --names 2> /dev/null < /dev/null)" -- "$cur")
+            return
+            ;;
+        --lang)
+            mapfile -t COMPREPLY < <(compgen -W 'system en hr' -- "$cur")
+            return
+            ;;
+        --name | -n)
+            return
+            ;;
+    esac
+
+    if [[ $cur == -* ]]; then
+        case $cmd in
+            '') opts+=' -V --version' ;;
+            list) opts+=' --json' ;;
+            monitor | watch | status-watch | log) opts+=' -n' ;;
+            up | connect) opts+=' --no-wait' ;;
+            status) opts+=' --brief --json' ;;
+            import-vpn | import-legacy) opts+=' --name' ;;
+            help) opts='' ;;
+        esac
+        mapfile -t COMPREPLY < <(compgen -W "$opts" -- "$cur")
+        return
+    fi
+
+    # Commands and files
+    ((positional > 0)) && return
+    case $cmd in
+        '' | help)
+            mapfile -t COMPREPLY < <(compgen -W "$commands" -- "$cur")
+            ;;
+        import-vpn) _sevpnctl_files "$cur" '!*.[vV][pP][nN]' ;;
+        save) _sevpnctl_files "$cur" '!*.[tT][oO][mM][lL]' ;;
+        import-legacy) _sevpnctl_files "$cur" '' ;;
+    esac
+}
+
+# _sevpnctl_files <word> <exclude pattern>: matching files, and all directories.
+_sevpnctl_files() {
+    compopt -o filenames 2> /dev/null
+    mapfile -t COMPREPLY < <({ compgen -f -X "$2" -- "$1"; compgen -d -- "$1"; } | sort -u)
+}
+
+complete -F _sevpnctl sevpnctl

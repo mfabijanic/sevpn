@@ -27,6 +27,7 @@ install -Dm644 "$data/net.sevpn.Client.desktop" "$DESTDIR$PREFIX/share/applicati
 for icon in "$data"/icons/hicolor/scalable/apps/*.svg; do
     install -Dm644 "$icon" "$DESTDIR$PREFIX/share/icons/hicolor/scalable/apps/$(basename "$icon")"
 done
+install -Dm644 "$data/bash-completion/sevpnctl" "$DESTDIR$PREFIX/share/bash-completion/completions/sevpnctl"
 install -Dm644 "$data/daemon.toml.example" "$DESTDIR$PREFIX/share/doc/sevpn/daemon.toml.example"
 
 # A direct install (no DESTDIR) is activated right away.

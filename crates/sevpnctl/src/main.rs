@@ -33,6 +33,9 @@ enum Cmd {
         /// JSON array (with localized error messages)
         #[arg(long)]
         json: bool,
+        /// Names only, one per line (for shell completion)
+        #[arg(long, hide = true, conflicts_with = "json")]
+        names: bool,
     },
     /// Print the connection list as a JSON line at start and on every change
     /// (for status bars); runs until stdout is closed
@@ -330,8 +333,14 @@ async fn main() {
     let proxy = Manager1Proxy::new(&bus).await.or_fail();
 
     match cli.command {
-        Cmd::List { json } => {
+        Cmd::List { json, names } => {
             let all = list(&proxy).await;
+            if names {
+                for c in all {
+                    println!("{}", c.name);
+                }
+                return;
+            }
             if json {
                 println!("{}", connections_json(&all));
                 return;
@@ -467,5 +476,126 @@ async fn main() {
             proxy.set_password(&name, &pw).await.or_fail();
             println!("{}", t!("cli.password_set"));
         }
+    }
+}
+
+/// The bash completion script against the command line definition.
+#[cfg(test)]
+mod completion_tests {
+    use std::collections::BTreeSet;
+    use std::process::Command;
+
+    use clap::CommandFactory;
+
+    use super::*;
+
+    const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/bash-completion/sevpnctl");
+
+    /// Run `setup` in an empty directory, then complete the last of `words`.
+    fn complete_in(setup: &str, words: &[&str]) -> BTreeSet<String> {
+        let program = format!(
+            r#"source "$1" || exit 1; shift
+            dir=$(mktemp -d) && cd "$dir" || exit 1
+            trap 'rm -rf "$dir"' EXIT
+            {setup}
+            COMP_WORDS=(sevpnctl "$@"); COMP_CWORD=$#
+            _sevpnctl
+            printf '%s\n' "${{COMPREPLY[@]}}""#
+        );
+        let out = Command::new("bash")
+            .args(["--norc", "-c", &program, "bash", SCRIPT])
+            .args(words)
+            .output()
+            .expect("bash");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let text = String::from_utf8(out.stdout).unwrap();
+        text.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()
+    }
+
+    fn complete(words: &[&str]) -> BTreeSet<String> {
+        complete_in("", words)
+    }
+
+    fn set(items: &[&str]) -> BTreeSet<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn command() -> clap::Command {
+        let mut cmd = Cli::command();
+        cmd.build();
+        cmd
+    }
+
+    fn options(cmd: &clap::Command) -> BTreeSet<String> {
+        cmd.get_arguments()
+            .filter(|a| !a.is_hide_set())
+            .flat_map(|a| {
+                let short = a.get_short().map(|c| format!("-{c}"));
+                short.into_iter().chain(a.get_long().map(|l| format!("--{l}")))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn commands() {
+        let expected: BTreeSet<_> = command()
+            .get_subcommands()
+            .filter(|c| !c.is_hide_set())
+            .map(|c| c.get_name().to_string())
+            .collect();
+        assert_eq!(complete(&[""]), expected);
+        assert_eq!(complete(&["-c", "x", "--lang", "=", "hr", ""]), expected);
+        assert_eq!(complete(&["help", ""]), expected);
+        assert_eq!(complete(&["imp"]), set(&["import-vpn", "import-legacy"]));
+        assert_eq!(complete(&["up", ""]), set(&[]));
+    }
+
+    #[test]
+    fn command_options() {
+        let cmd = command();
+        assert_eq!(complete(&["-"]), options(&cmd));
+        for sub in cmd.get_subcommands().filter(|c| c.get_name() != "help") {
+            for name in std::iter::once(sub.get_name()).chain(sub.get_all_aliases()) {
+                assert_eq!(complete(&[name, "-"]), options(sub), "sevpnctl {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn connection_names() {
+        let setup = r#"printf '#!/bin/sh\n[ "$*" = "list --names" ] && echo home && echo office-1\n' > sevpnctl
+            chmod +x sevpnctl; PATH=$dir:$PATH"#;
+        let all = set(&["home", "office-1"]);
+        assert_eq!(complete_in(setup, &["-c", ""]), all);
+        assert_eq!(complete_in(setup, &["up", "--connection", "="]), all);
+        assert_eq!(complete_in(setup, &["--connection", "=", "of"]), set(&["office-1"]));
+        // No daemon
+        let setup = r#"printf '#!/bin/sh\necho broken >&2; exit 1\n' > sevpnctl
+            chmod +x sevpnctl; PATH=$dir:$PATH"#;
+        assert_eq!(complete_in(setup, &["-c", ""]), set(&[]));
+    }
+
+    #[test]
+    fn option_values() {
+        let langs: BTreeSet<_> = std::iter::once("system")
+            .chain(sevpn_core::i18n::SUPPORTED.iter().copied())
+            .map(str::to_string)
+            .collect();
+        assert_eq!(complete(&["--lang", ""]), langs);
+        assert_eq!(complete(&["log", "-n", ""]), set(&[]));
+        assert_eq!(complete(&["import-vpn", "--name", ""]), set(&[]));
+    }
+
+    #[test]
+    fn files() {
+        let setup = "touch a.vpn 'my office.VPN' b.toml c.conf; mkdir dir";
+        assert_eq!(complete_in(setup, &["import-vpn", ""]), set(&["a.vpn", "my office.VPN", "dir"]));
+        assert_eq!(complete_in(setup, &["import-vpn", "--name", "x", "m"]), set(&["my office.VPN"]));
+        assert_eq!(complete_in(setup, &["import-vpn", "a.vpn", ""]), set(&[]));
+        assert_eq!(complete_in(setup, &["save", ""]), set(&["b.toml", "dir"]));
+        assert_eq!(
+            complete_in(setup, &["import-legacy", ""]),
+            set(&["a.vpn", "my office.VPN", "b.toml", "c.conf", "dir"])
+        );
     }
 }

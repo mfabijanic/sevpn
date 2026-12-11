@@ -10,7 +10,8 @@ Project.
   on the `vpn_<nic>` interface. Without NetworkManager it falls back to dhclient with
   systemd-resolved or resolv.conf.
 - **sevpnctl** – command line tool: `list`, `up`, `down`, `status`, `watch`, `diag`, `log`,
-  `import-vpn`, `import-legacy`, `password`.
+  `import-vpn`, `import-legacy`, `password`. Tab completion in bash needs the
+  `bash-completion` package.
 - **sevpn-gui** – GTK 4 / libadwaita window and tray icon (StatusNotifierItem).
 
 The interface language follows the system locale (English, Croatian), and it can be changed

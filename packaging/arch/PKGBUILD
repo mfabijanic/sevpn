@@ -16,6 +16,7 @@ optdepends=(
     'softethervpn: SoftEther VPN Client (vpnclient, vpncmd)'
     'dhclient: DHCP without NetworkManager'
     'nftables: kill switch'
+    'bash-completion: Tab completion for sevpnctl'
 )
 install=sevpn.install
 options=('!lto' '!debug')
