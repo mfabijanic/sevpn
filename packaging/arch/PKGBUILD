@@ -3,7 +3,7 @@
 # Maintainer: Matej Fabijanić <3000364+mfabijanic@users.noreply.github.com>
 
 pkgname=sevpn
-pkgver=0.5.0
+pkgver=0.5.1
 pkgrel=1
 pkgdesc='SoftEther VPN client manager: system service, CLI and GTK interface'
 url='https://github.com/mfabijanic/sevpn'
