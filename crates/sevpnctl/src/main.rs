@@ -191,8 +191,9 @@ fn exit_when_stdout_closes() {
     });
 }
 
-/// `sevpnctl monitor`: the connection list on start, on every state change,
-/// when the daemon comes or goes, and every `interval`.
+/// `sevpnctl monitor`: the connection list on start, on every state change, when
+/// a connection is saved, deleted or imported, when the daemon comes or goes, and
+/// every `interval`.
 async fn monitor(bus: &zbus::Connection, interval: Duration) {
     exit_when_stdout_closes();
     loop {
@@ -208,9 +209,11 @@ async fn monitor(bus: &zbus::Connection, interval: Duration) {
                 continue;
             }
         };
-        let (Ok(mut changes), Ok(mut owners)) =
-            (proxy.receive_state_changed().await, proxy.inner().receive_owner_changed().await)
-        else {
+        let (Ok(mut changes), Ok(mut list_changes), Ok(mut owners)) = (
+            proxy.receive_state_changed().await,
+            proxy.receive_connections_changed().await,
+            proxy.inner().receive_owner_changed().await,
+        ) else {
             tokio::time::sleep(Duration::from_secs(5)).await;
             continue;
         };
@@ -221,6 +224,7 @@ async fn monitor(bus: &zbus::Connection, interval: Duration) {
         loop {
             tokio::select! {
                 Some(_) = changes.next() => { emit_list(&proxy).await; }
+                Some(_) = list_changes.next() => { emit_list(&proxy).await; }
                 Some(owner) = owners.next() => {
                     if owner.is_some() {
                         emit_list(&proxy).await;

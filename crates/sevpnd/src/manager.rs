@@ -443,6 +443,12 @@ impl Manager {
         }
     }
 
+    /// Send `ConnectionsChanged`: a connection was saved, deleted or imported.
+    pub async fn connections_changed(&self) {
+        let Some(em) = self.emitter.get() else { return };
+        let _ = service::Service::connections_changed(em).await;
+    }
+
     /// Send `StateChanged` with the current state, so clients refresh.
     async fn emit(&self, name: &str) {
         let Some(em) = self.emitter.get() else { return };

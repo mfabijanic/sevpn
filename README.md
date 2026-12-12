@@ -63,8 +63,8 @@ sevpnctl -c my diag
 ## Status bars
 
 `sevpnctl list --json` prints the connections as JSON. `sevpnctl monitor` prints the same list
-as one JSON line on start, on every state change, when the daemon comes or goes, and every 30
-seconds (`-n`). It ends when its reader closes. The Omarchy bar plugin `sevpn-omarchy` is built
+as one JSON line on start, on every state change, when a connection is saved, deleted or
+imported, when the daemon comes or goes, and every 30 seconds (`-n`). It ends when its reader closes. The Omarchy bar plugin `sevpn-omarchy` is built
 on this.
 
 ## Local networks

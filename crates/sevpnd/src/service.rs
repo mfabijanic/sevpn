@@ -61,6 +61,13 @@ impl Service {
             Err(SevpnError::new(ErrorCode::NotAuthorized, action))
         }
     }
+
+    /// After a change to the connection list: tell clients, if it succeeded.
+    async fn list_changed<T>(&self, result: &Result<T, SevpnError>) {
+        if result.is_ok() {
+            self.manager.connections_changed().await;
+        }
+    }
 }
 
 #[interface(name = "net.sevpn.Manager1")]
@@ -87,7 +94,9 @@ impl Service {
         #[zbus(header)] header: Header<'_>,
     ) -> Result<(), SevpnError> {
         self.authorize(conn, &header, ACTION_CONFIGURE).await?;
-        self.manager.save_text(name, toml)
+        let result = self.manager.save_text(name, toml);
+        self.list_changed(&result).await;
+        result
     }
 
     async fn delete_connection(
@@ -97,7 +106,9 @@ impl Service {
         #[zbus(header)] header: Header<'_>,
     ) -> Result<(), SevpnError> {
         self.authorize(conn, &header, ACTION_CONFIGURE).await?;
-        self.manager.delete(name).await
+        let result = self.manager.delete(name).await;
+        self.list_changed(&result).await;
+        result
     }
 
     async fn import_vpn_file(
@@ -108,7 +119,9 @@ impl Service {
         #[zbus(header)] header: Header<'_>,
     ) -> Result<String, SevpnError> {
         self.authorize(conn, &header, ACTION_CONFIGURE).await?;
-        self.manager.import_vpn(name, contents).await
+        let result = self.manager.import_vpn(name, contents).await;
+        self.list_changed(&result).await;
+        result
     }
 
     async fn import_legacy(
@@ -119,7 +132,9 @@ impl Service {
         #[zbus(header)] header: Header<'_>,
     ) -> Result<String, SevpnError> {
         self.authorize(conn, &header, ACTION_CONFIGURE).await?;
-        self.manager.import_legacy(name, contents)
+        let result = self.manager.import_legacy(name, contents);
+        self.list_changed(&result).await;
+        result
     }
 
     async fn set_password(
@@ -196,6 +211,10 @@ impl Service {
         self.authorize(conn, &header, ACTION_CONNECT).await?;
         self.manager.diagnose(name).await
     }
+
+    /// A connection was saved, deleted or imported: clients read the list again.
+    #[zbus(signal)]
+    pub async fn connections_changed(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
 
     #[zbus(signal)]
     pub async fn state_changed(

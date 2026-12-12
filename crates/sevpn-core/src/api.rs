@@ -341,6 +341,11 @@ pub trait Manager1 {
     fn get_log(&self, name: &str, lines: u32) -> Result<String, SevpnError>;
     fn diagnose(&self, name: &str) -> Result<String, SevpnError>;
 
+    /// A connection was saved, deleted or imported (its settings, such as `allow_bypass`,
+    /// changed without a state change).
+    #[zbus(signal)]
+    fn connections_changed(&self) -> zbus::Result<()>;
+
     #[zbus(signal)]
     fn state_changed(
         &self,
