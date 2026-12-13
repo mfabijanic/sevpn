@@ -241,6 +241,12 @@ impl VpnClient {
         self.cmd("AccountImport", &[&path]).await.map(|_| ())
     }
 
+    /// Write the account as a `.vpn` file (`AccountExport`).
+    pub async fn export(&self, name: &str, path: &Path) -> Result<(), VpnCmdError> {
+        let path = format!("/SAVEPATH:{}", path.display());
+        self.cmd("AccountExport", &[name, &path]).await.map(|_| ())
+    }
+
     pub async fn delete_account(&self, name: &str) -> Result<(), VpnCmdError> {
         self.cmd("AccountDelete", &[name]).await.map(|_| ())
     }

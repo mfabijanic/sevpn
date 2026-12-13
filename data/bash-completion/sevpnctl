@@ -5,7 +5,7 @@
 _sevpnctl() {
     local cur=${COMP_WORDS[COMP_CWORD]} prev='' cmd='' positional=0 i word
     local commands='list monitor up down status watch diag log show save delete
-        import-vpn import-legacy password bypass help'
+        import-vpn import-legacy export-vpn export-legacy password bypass help'
     local opts='-c --connection --lang -h --help'
     COMPREPLY=()
 
@@ -16,7 +16,7 @@ _sevpnctl() {
         word=${COMP_WORDS[i]}
         [[ $word == '=' ]] && continue
         case $prev in
-            -c | --connection | --lang | --name | -n)
+            -c | --connection | --lang | --name | -n | -o | --output)
                 # $word is the value of $prev.
                 prev=''
                 continue
@@ -47,6 +47,10 @@ _sevpnctl() {
         --name | -n)
             return
             ;;
+        -o | --output)
+            _sevpnctl_files "$cur" ''
+            return
+            ;;
     esac
 
     if [[ $cur == -* ]]; then
@@ -57,6 +61,7 @@ _sevpnctl() {
             up | connect) opts+=' --no-wait' ;;
             status) opts+=' --brief --json' ;;
             import-vpn | import-legacy) opts+=' --name' ;;
+            export-vpn | export-legacy) opts+=' -o --output' ;;
             help) opts='' ;;
         esac
         mapfile -t COMPREPLY < <(compgen -W "$opts" -- "$cur")

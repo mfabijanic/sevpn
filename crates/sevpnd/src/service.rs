@@ -137,6 +137,16 @@ impl Service {
         result
     }
 
+    async fn export_vpn_file(
+        &self,
+        name: &str,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<String, SevpnError> {
+        self.authorize(conn, &header, ACTION_CONFIGURE).await?;
+        self.manager.export_vpn(name).await
+    }
+
     async fn set_password(
         &self,
         name: &str,

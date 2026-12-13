@@ -29,6 +29,7 @@ pub enum ErrorCode {
     NoDhcpClient,
     Busy,
     ImportFailed,
+    ExportFailed,
     BypassNotAllowed,
     Failed,
 }
@@ -53,6 +54,7 @@ impl ErrorCode {
             ErrorCode::NoDhcpClient => "no_dhcp_client",
             ErrorCode::Busy => "busy",
             ErrorCode::ImportFailed => "import_failed",
+            ErrorCode::ExportFailed => "export_failed",
             ErrorCode::BypassNotAllowed => "bypass_not_allowed",
             ErrorCode::Failed => "failed",
         }
@@ -92,6 +94,7 @@ pub enum SevpnError {
     NoDhcpClient(String),
     Busy(String),
     ImportFailed(String),
+    ExportFailed(String),
     BypassNotAllowed(String),
     Failed(String),
 }
@@ -117,6 +120,7 @@ impl SevpnError {
             ErrorCode::NoDhcpClient => SevpnError::NoDhcpClient(p),
             ErrorCode::Busy => SevpnError::Busy(p),
             ErrorCode::ImportFailed => SevpnError::ImportFailed(p),
+            ErrorCode::ExportFailed => SevpnError::ExportFailed(p),
             ErrorCode::BypassNotAllowed => SevpnError::BypassNotAllowed(p),
             ErrorCode::Failed => SevpnError::Failed(p),
         }
@@ -144,6 +148,7 @@ impl SevpnError {
             NoDhcpClient(p) => (ErrorCode::NoDhcpClient, p.clone()),
             Busy(p) => (ErrorCode::Busy, p.clone()),
             ImportFailed(p) => (ErrorCode::ImportFailed, p.clone()),
+            ExportFailed(p) => (ErrorCode::ExportFailed, p.clone()),
             BypassNotAllowed(p) => (ErrorCode::BypassNotAllowed, p.clone()),
             Failed(p) => (ErrorCode::Failed, p.clone()),
         }
@@ -331,6 +336,8 @@ pub trait Manager1 {
     fn import_vpn_file(&self, name: &str, contents: &str) -> Result<String, SevpnError>;
     /// Import a legacy shell configuration (`KEY="value"`); returns the connection name.
     fn import_legacy(&self, name: &str, contents: &str) -> Result<String, SevpnError>;
+    /// The SoftEther account as a `.vpn` file, without the password.
+    fn export_vpn_file(&self, name: &str) -> Result<String, SevpnError>;
     fn set_password(&self, name: &str, password: &str) -> Result<(), SevpnError>;
     fn connect(&self, name: &str) -> Result<(), SevpnError>;
     fn disconnect(&self, name: &str) -> Result<(), SevpnError>;

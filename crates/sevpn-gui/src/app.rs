@@ -7,10 +7,10 @@ use adw::prelude::*;
 use futures_util::StreamExt;
 use relm4::{Component, ComponentParts, ComponentSender, RelmWidgetExt, adw, gtk};
 use rust_i18n::t;
-use sevpn_core::api::{ConnState, ConnectionSummary, ErrorCode, ErrorInfo, Status};
+use sevpn_core::api::{ConnState, ConnectionSummary, ErrorCode, ErrorInfo, SevpnError, Status};
 use sevpn_core::config::Connection;
 
-use crate::dialogs::{self, ImportKind};
+use crate::dialogs::{self, FileKind};
 use crate::settings::{self, GuiSettings};
 use crate::tray::{self, Tray};
 use crate::style;
@@ -57,8 +57,10 @@ pub enum AppMsg {
     Delete(String),
     DiagnoseSelected,
     LogSelected,
-    Import(ImportKind),
-    ImportFile(ImportKind, PathBuf),
+    Import(FileKind),
+    ImportFile(FileKind, PathBuf),
+    ExportSelected(FileKind),
+    ExportFile(FileKind, String, PathBuf),
     Preferences,
     About,
     SetLanguage(String),
@@ -70,11 +72,11 @@ pub enum AppMsg {
     Restart,
 }
 
-impl std::fmt::Debug for ImportKind {
+impl std::fmt::Debug for FileKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            ImportKind::Vpn => "Vpn",
-            ImportKind::Legacy => "Legacy",
+            FileKind::Vpn => "Vpn",
+            FileKind::Legacy => "Legacy",
         })
     }
 }
@@ -278,12 +280,12 @@ impl Component for App {
                                             gtk::Button {
                                                 set_label: &t!("gui.import_vpn"),
                                                 add_css_class: "flat",
-                                                connect_clicked => AppMsg::Import(ImportKind::Vpn),
+                                                connect_clicked => AppMsg::Import(FileKind::Vpn),
                                             },
                                             gtk::Button {
                                                 set_label: &t!("gui.import_legacy"),
                                                 add_css_class: "flat",
-                                                connect_clicked => AppMsg::Import(ImportKind::Legacy),
+                                                connect_clicked => AppMsg::Import(FileKind::Legacy),
                                             },
                                         },
                                     },
@@ -338,7 +340,7 @@ impl Component for App {
                                         set_halign: gtk::Align::Center,
                                         add_css_class: "pill",
                                         add_css_class: "suggested-action",
-                                        connect_clicked => AppMsg::Import(ImportKind::Vpn),
+                                        connect_clicked => AppMsg::Import(FileKind::Vpn),
                                     },
                                 },
                                 add_named[Some("daemon")] = &adw::StatusPage {
@@ -403,6 +405,17 @@ impl Component for App {
                                                 set_label: &t!("gui.log"),
                                                 add_css_class: "flat",
                                                 connect_clicked => AppMsg::LogSelected,
+                                            },
+                                            gtk::Separator {},
+                                            gtk::Button {
+                                                set_label: &t!("gui.export_vpn"),
+                                                add_css_class: "flat",
+                                                connect_clicked => AppMsg::ExportSelected(FileKind::Vpn),
+                                            },
+                                            gtk::Button {
+                                                set_label: &t!("gui.export_legacy"),
+                                                add_css_class: "flat",
+                                                connect_clicked => AppMsg::ExportSelected(FileKind::Legacy),
                                             },
                                             gtk::Separator {},
                                             gtk::Button {
@@ -1062,12 +1075,50 @@ impl Component for App {
                 sender.oneshot_command(async move {
                     let r = client::call(|p| async move {
                         match kind {
-                            ImportKind::Vpn => p.import_vpn_file("", &contents).await,
-                            ImportKind::Legacy => p.import_legacy(&stem, &contents).await,
+                            FileKind::Vpn => p.import_vpn_file("", &contents).await,
+                            FileKind::Legacy => p.import_legacy(&stem, &contents).await,
                         }
                     })
                     .await;
                     CmdOut::Done(r.map(|name| Some(t!("gui.imported", name = name).into_owned())))
+                });
+            }
+            AppMsg::ExportSelected(kind) => {
+                if let Some(name) = self.selected.clone() {
+                    dialogs::choose_export_file(root.upcast_ref(), kind, name, input);
+                }
+            }
+            AppMsg::ExportFile(kind, name, path) => {
+                sender.oneshot_command(async move {
+                    let r = client::call(|p| {
+                        let name = name.clone();
+                        async move {
+                            match kind {
+                                FileKind::Vpn => p.export_vpn_file(&name).await,
+                                FileKind::Legacy => {
+                                    let toml = p.get_connection(&name).await?;
+                                    let conn = Connection::from_toml(&toml)
+                                        .map_err(|e| SevpnError::new(e.code, e.field))?;
+                                    Ok(sevpn_core::import::to_legacy(&name, &conn))
+                                }
+                            }
+                        }
+                    })
+                    .await
+                    .and_then(|text| {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .create(true)
+                            .truncate(true)
+                            .mode(0o600)
+                            .open(&path)
+                            .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()))
+                            .map_err(|e| format!("{}: {e}", path.display()))
+                    });
+                    CmdOut::Done(r.map(|()| {
+                        Some(t!("gui.exported", name = name, path = path.display()).into_owned())
+                    }))
                 });
             }
             AppMsg::Preferences => dialogs::preferences(root, &self.settings, input),

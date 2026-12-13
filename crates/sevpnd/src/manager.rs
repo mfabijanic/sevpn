@@ -365,11 +365,36 @@ impl Manager {
         let mut conn = import::from_legacy(contents)?;
         let wanted = if name.is_empty() { conn.account_name("vpn").to_string() } else { name.to_string() };
         let name = self.unique_name(&wanted)?;
-        if conn.account.is_empty() {
+        // A SoftEther account belongs to one connection (an export imported next to its original).
+        let taken = self
+            .names()
+            .iter()
+            .filter_map(|n| self.load(n).ok().map(|c| c.account_name(n).to_string()))
+            .any(|a| a == conn.account);
+        if conn.account.is_empty() || taken {
             conn.account = name.clone();
         }
+        conn.nic = self.unique_nic(&conn.nic);
         self.save(&name, &conn)?;
         Ok(name)
+    }
+
+    /// The SoftEther account of a connection as a `.vpn` file, without saved passwords.
+    pub async fn export_vpn(&self, name: &str) -> Result<String, SevpnError> {
+        let conn = self.load(name)?;
+        // The account may not exist yet (legacy import) or may differ from the configuration.
+        self.sync_account(name, &conn, &conn.server).await?;
+
+        let path = self.settings.state_dir.join(format!("export-{}.vpn", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let res = self.vpn()?.export(conn.account_name(name), &path).await;
+        let text = res
+            .map_err(|e| err(ErrorCode::ExportFailed, e.message))
+            .and_then(|()| std::fs::read(&path).map_err(|e| err(ErrorCode::ExportFailed, e.to_string())));
+        let _ = std::fs::remove_file(&path);
+        let text = String::from_utf8_lossy(&text?).trim_start_matches('\u{feff}').to_string();
+        info!("Exported {name} as .vpn file");
+        Ok(import::strip_vpn_secrets(&text))
     }
 
     /// `server`: the host name of the configuration, or an address of it.

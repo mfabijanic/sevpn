@@ -1,4 +1,4 @@
-//! Importers: legacy shell configuration and SoftEther `.vpn` export files.
+//! Importers and exporters: legacy shell configuration and SoftEther `.vpn` export files.
 
 use std::collections::BTreeMap;
 
@@ -139,8 +139,8 @@ pub fn from_legacy(text: &str) -> Result<Connection, ConfigError> {
         route_mode: one(&v, "ROUTE_MODE").parse().unwrap_or(RouteMode::Auto),
         default_metric: num(&one(&v, "VPN_DEFAULT_METRIC"), d.default_metric),
         routes: list(&v, "VPN_ROUTES"),
-        allow_lan: d.allow_lan,
-        local_networks: d.local_networks.clone(),
+        allow_lan: yes(&one(&v, "ALLOW_LAN"), d.allow_lan),
+        local_networks: list(&v, "VPN_LOCAL_NETWORKS"),
         ipv6: one(&v, "VPN_IPV6").parse().unwrap_or_default(),
         block_ipv6_leak: yes(&one(&v, "BLOCK_IPV6_LEAK"), true),
         use_dhcp_dns: yes(&one(&v, "USE_DHCP_DNS"), true),
@@ -148,12 +148,70 @@ pub fn from_legacy(text: &str) -> Result<Connection, ConfigError> {
         dns_search: list(&v, "VPN_DNS_SEARCH"),
         dns_default_route: yes(&one(&v, "DNS_DEFAULT_ROUTE"), true),
         killswitch: yes(&one(&v, "KILLSWITCH"), false),
-        allow_bypass: d.allow_bypass,
+        allow_bypass: yes(&one(&v, "ALLOW_BYPASS"), d.allow_bypass),
         retry_count: num(&one(&v, "VPN_RETRY_COUNT"), d.retry_count),
         retry_interval: num(&one(&v, "VPN_RETRY_INTERVAL"), d.retry_interval),
     };
     conn.validate()?;
     Ok(conn)
+}
+
+/// Shell quoting that [`parse_shell_vars`] reads back (it knows no escapes).
+fn quote(s: &str) -> String {
+    if s.contains('"') { format!("'{s}'") } else { format!("\"{s}\"") }
+}
+
+fn yes_no(b: bool) -> &'static str {
+    if b { "yes" } else { "no" }
+}
+
+/// Write a [`Connection`] as a legacy shell configuration, read back by [`from_legacy`].
+pub fn to_legacy(name: &str, conn: &Connection) -> String {
+    use std::fmt::Write;
+    let mut o = String::new();
+    let mut var = |key: &str, value: &str| {
+        let _ = writeln!(o, "{key}={}", quote(value));
+    };
+    var("VPN_NAME", name);
+    if !conn.account.is_empty() {
+        var("VPN_ACCOUNT", &conn.account);
+    }
+    var("VPN_SERVER", &conn.server);
+    if !conn.server_ip.is_empty() {
+        var("VPN_SERVER_IP", &conn.server_ip);
+    }
+    var("VPN_PORT", &conn.port.to_string());
+    var("VPN_HUB", &conn.hub);
+    var("VPN_USERNAME", &conn.username);
+    var("VPN_AUTH_TYPE", conn.auth_type.as_str());
+    var("VPN_NIC_NAME", &conn.nic);
+    var("CONNECT_TIMEOUT", &conn.connect_timeout.to_string());
+    var("DHCP_TIMEOUT", &conn.dhcp_timeout.to_string());
+    var("ROUTE_MODE", conn.route_mode.as_str());
+    var("VPN_DEFAULT_METRIC", &conn.default_metric.to_string());
+    var("ALLOW_LAN", yes_no(conn.allow_lan));
+    var("VPN_IPV6", conn.ipv6.as_str());
+    var("BLOCK_IPV6_LEAK", yes_no(conn.block_ipv6_leak));
+    var("USE_DHCP_DNS", yes_no(conn.use_dhcp_dns));
+    var("DNS_DEFAULT_ROUTE", yes_no(conn.dns_default_route));
+    var("KILLSWITCH", yes_no(conn.killswitch));
+    var("ALLOW_BYPASS", yes_no(conn.allow_bypass));
+    var("VPN_RETRY_COUNT", &conn.retry_count.to_string());
+    var("VPN_RETRY_INTERVAL", &conn.retry_interval.to_string());
+
+    for (key, values) in [
+        ("VPN_ROUTES", &conn.routes),
+        ("VPN_LOCAL_NETWORKS", &conn.local_networks),
+        ("VPN_DNS_SERVERS", &conn.dns_servers),
+        ("VPN_DNS_SEARCH", &conn.dns_search),
+    ] {
+        let _ = writeln!(o, "{key}=(");
+        for v in values {
+            let _ = writeln!(o, "    {}", quote(v));
+        }
+        let _ = writeln!(o, ")");
+    }
+    format!("# sevpn connection {name}\n{o}")
 }
 
 trait OrElseStr {
@@ -258,6 +316,20 @@ pub fn rewrite_vpn_names(text: &str, account: &str, nic: &str) -> String {
         .join("\n")
 }
 
+/// Remove saved passwords and private keys from a `.vpn` file before it leaves the machine.
+pub fn strip_vpn_secrets(text: &str) -> String {
+    const SECRETS: [&str; 4] = ["HashedPassword", "EncryptedPassword", "PlainPassword", "ClientKey"];
+    text.lines()
+        .filter(|line| {
+            let mut parts = line.split_whitespace();
+            parts.next();
+            !parts.next().is_some_and(|key| SECRETS.contains(&key))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+
 /// Convert a parsed `.vpn` file to a [`Connection`].
 pub fn from_vpn_file(f: &VpnFile, account: &str) -> Connection {
     Connection {
@@ -328,6 +400,57 @@ KILLSWITCH="no"
         let f2 = parse_vpn_file(&re);
         assert_eq!(f2.account_name, "new name");
         assert_eq!(f2.device_name, "nic2");
+    }
+
+    #[test]
+    fn legacy_round_trip() {
+        let c = Connection {
+            account: "Office".into(),
+            server: "vpn.example.com".into(),
+            server_ip: "192.0.2.10".into(),
+            port: 5555,
+            hub: "HUB".into(),
+            username: "user.name".into(),
+            auth_type: AuthType::Radius,
+            nic: "office".into(),
+            route_mode: RouteMode::Full,
+            routes: vec!["10.0.0.0/8".into(), "2001:db8::/32".into()],
+            allow_lan: true,
+            local_networks: vec!["192.168.1.0/24".into()],
+            ipv6: crate::config::Ipv6Mode::Disabled,
+            block_ipv6_leak: false,
+            use_dhcp_dns: false,
+            dns_servers: vec!["192.0.2.53".into()],
+            dns_search: vec!["example.com".into(), "corp.example.com".into()],
+            dns_default_route: false,
+            killswitch: true,
+            retry_count: 3,
+            retry_interval: 7,
+            ..Default::default()
+        };
+        assert_eq!(from_legacy(&to_legacy("office", &c)).unwrap(), c);
+
+        let d = Connection {
+            server: "vpn.example.com".into(),
+            hub: "HUB".into(),
+            username: "u".into(),
+            nic: "x".into(),
+            allow_bypass: true,
+            ..Default::default()
+        };
+        let back = from_legacy(&to_legacy("plain", &d)).unwrap();
+        assert_eq!(back, Connection { account: "plain".into(), ..d });
+    }
+
+    #[test]
+    fn strip_secrets() {
+        let with = VPN.replace("uint AuthType 2", "uint AuthType 2\n\t\tbyte HashedPassword abcd==");
+        let out = strip_vpn_secrets(&with);
+        assert!(!out.contains("HashedPassword"));
+        let f = parse_vpn_file(&out);
+        assert_eq!(f.hostname, "vpn.example.com");
+        assert_eq!(f.username, "user");
+        assert_eq!(f.auth_type, 2);
     }
 
     #[test]

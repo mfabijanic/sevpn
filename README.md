@@ -10,7 +10,7 @@ Project.
   on the `vpn_<nic>` interface. Without NetworkManager it falls back to dhclient with
   systemd-resolved or resolv.conf.
 - **sevpnctl** – command line tool: `list`, `up`, `down`, `status`, `watch`, `diag`, `log`,
-  `import-vpn`, `import-legacy`, `password`, `bypass`. Tab completion in bash needs the
+  `import-vpn`, `import-legacy`, `export-vpn`, `export-legacy`, `password`, `bypass`. Tab completion in bash needs the
   `bash-completion` package.
 - **sevpn-gui** – GTK 4 / libadwaita window and tray icon (StatusNotifierItem).
 
@@ -59,6 +59,12 @@ sevpnctl -c my password
 sevpnctl -c my up
 sevpnctl -c my diag
 ```
+
+A connection can be exported in the same formats (also from the GUI connection menu):
+`sevpnctl -c my export-vpn -o my.vpn` writes the SoftEther account without the saved
+password (set it again after importing), and `sevpnctl -c my export-legacy -o my.conf`
+writes every sevpn setting (routes, DNS, kill switch, …) as `KEY="value"` lines, which
+`import-legacy` reads back.
 
 ## Status bars
 

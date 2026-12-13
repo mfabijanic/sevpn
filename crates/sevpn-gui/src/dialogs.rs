@@ -420,35 +420,44 @@ pub fn about(parent: &impl IsA<gtk::Widget>) {
     about.present(Some(parent));
 }
 
-/// Kind of file to import.
+/// Kind of file to import or export.
 #[derive(Clone, Copy)]
-pub enum ImportKind {
+pub enum FileKind {
     Vpn,
     Legacy,
 }
 
-pub fn choose_import_file(window: &gtk::Window, kind: ImportKind, sender: Sender<AppMsg>) {
-    let filters = gtk::gio::ListStore::new::<gtk::FileFilter>();
-    let main = gtk::FileFilter::new();
-    match kind {
-        ImportKind::Vpn => {
-            main.set_name(Some(&t!("gui.filter_vpn")));
-            main.add_pattern("*.vpn");
-        }
-        ImportKind::Legacy => {
-            main.set_name(Some(&t!("gui.filter_conf")));
-            main.add_pattern("*.conf");
+impl FileKind {
+    fn extension(self) -> &'static str {
+        match self {
+            FileKind::Vpn => "vpn",
+            FileKind::Legacy => "conf",
         }
     }
-    let all = gtk::FileFilter::new();
-    all.set_name(Some(&t!("gui.filter_all")));
-    all.add_pattern("*");
-    filters.append(&main);
-    filters.append(&all);
 
+    /// The file type filter and an "all files" filter, the first one selected.
+    fn filters(self) -> (gtk::gio::ListStore, gtk::FileFilter) {
+        let filters = gtk::gio::ListStore::new::<gtk::FileFilter>();
+        let main = gtk::FileFilter::new();
+        main.set_name(Some(&match self {
+            FileKind::Vpn => t!("gui.filter_vpn"),
+            FileKind::Legacy => t!("gui.filter_conf"),
+        }));
+        main.add_pattern(&format!("*.{}", self.extension()));
+        let all = gtk::FileFilter::new();
+        all.set_name(Some(&t!("gui.filter_all")));
+        all.add_pattern("*");
+        filters.append(&main);
+        filters.append(&all);
+        (filters, main)
+    }
+}
+
+pub fn choose_import_file(window: &gtk::Window, kind: FileKind, sender: Sender<AppMsg>) {
+    let (filters, main) = kind.filters();
     let title = match kind {
-        ImportKind::Vpn => t!("gui.import_vpn"),
-        ImportKind::Legacy => t!("gui.import_legacy"),
+        FileKind::Vpn => t!("gui.import_vpn"),
+        FileKind::Legacy => t!("gui.import_legacy"),
     };
     let dialog = gtk::FileDialog::builder()
         .title(title.trim_end_matches('…'))
@@ -461,6 +470,28 @@ pub fn choose_import_file(window: &gtk::Window, kind: ImportKind, sender: Sender
             && let Some(path) = file.path()
         {
             sender.emit(AppMsg::ImportFile(kind, path));
+        }
+    });
+}
+
+pub fn choose_export_file(window: &gtk::Window, kind: FileKind, name: String, sender: Sender<AppMsg>) {
+    let (filters, main) = kind.filters();
+    let title = match kind {
+        FileKind::Vpn => t!("gui.export_vpn"),
+        FileKind::Legacy => t!("gui.export_legacy"),
+    };
+    let dialog = gtk::FileDialog::builder()
+        .title(title.trim_end_matches('…'))
+        .modal(true)
+        .filters(&filters)
+        .default_filter(&main)
+        .initial_name(format!("{name}.{}", kind.extension()))
+        .build();
+    dialog.save(Some(window), None::<&gtk::gio::Cancellable>, move |res| {
+        if let Ok(file) = res
+            && let Some(path) = file.path()
+        {
+            sender.emit(AppMsg::ExportFile(kind, name.clone(), path));
         }
     });
 }

@@ -19,6 +19,10 @@ pub enum AuthType {
 }
 
 impl AuthType {
+    pub fn as_str(self) -> &'static str {
+        self.as_vpncmd()
+    }
+
     pub fn as_vpncmd(self) -> &'static str {
         match self {
             AuthType::Standard => "standard",
@@ -38,6 +42,16 @@ pub enum RouteMode {
     Full,
     /// Never route the default route through the VPN.
     Split,
+}
+
+impl RouteMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RouteMode::Auto => "auto",
+            RouteMode::Full => "full",
+            RouteMode::Split => "split",
+        }
+    }
 }
 
 impl FromStr for RouteMode {
@@ -72,6 +86,15 @@ pub enum Ipv6Mode {
     Auto,
     /// IPv6 switched off on the VPN interface.
     Disabled,
+}
+
+impl Ipv6Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Ipv6Mode::Auto => "auto",
+            Ipv6Mode::Disabled => "disabled",
+        }
+    }
 }
 
 impl FromStr for Ipv6Mode {

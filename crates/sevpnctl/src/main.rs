@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand};
 use futures_util::StreamExt;
 use rust_i18n::t;
 use sevpn_core::api::{ConnState, ConnectionSummary, Manager1Proxy, SevpnError, Status};
+use sevpn_core::config::Connection;
 
 rust_i18n::i18n!("../sevpn-core/locales", fallback = "en");
 
@@ -92,6 +93,18 @@ enum Cmd {
         file: PathBuf,
         #[arg(long)]
         name: Option<String>,
+    },
+    /// Export the connection as a SoftEther .vpn file (without the password)
+    ExportVpn {
+        /// Write to this file instead of standard output
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Export the connection as a legacy shell configuration (KEY="value")
+    ExportLegacy {
+        /// Write to this file instead of standard output
+        #[arg(short, long)]
+        output: Option<PathBuf>,
     },
     /// Set the account password (asked interactively)
     Password,
@@ -336,6 +349,27 @@ fn read_file(path: &PathBuf) -> String {
     })
 }
 
+/// Print an export, or write it to a private file.
+fn write_export(name: &str, text: &str, output: Option<PathBuf>) {
+    let Some(path) = output else {
+        print!("{text}");
+        return;
+    };
+    use std::os::unix::fs::OpenOptionsExt;
+    let res = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)
+        .and_then(|mut f| f.write_all(text.as_bytes()));
+    if let Err(e) = res {
+        eprintln!("{}: {e}", path.display());
+        std::process::exit(1)
+    }
+    println!("{}", t!("cli.exported", name = name, path = path.display()));
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let cli = Cli::parse();
@@ -484,6 +518,20 @@ async fn main() {
                 .or_fail();
             println!("{}", t!("cli.imported", name = name));
         }
+        Cmd::ExportVpn { output } => {
+            let name = pick(&proxy, &cli.connection).await;
+            let text = proxy.export_vpn_file(&name).await.or_fail();
+            write_export(&name, &text, output);
+        }
+        Cmd::ExportLegacy { output } => {
+            let name = pick(&proxy, &cli.connection).await;
+            let toml = proxy.get_connection(&name).await.or_fail();
+            let conn = Connection::from_toml(&toml).unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(1)
+            });
+            write_export(&name, &sevpn_core::import::to_legacy(&name, &conn), output);
+        }
         Cmd::Password => {
             let name = pick(&proxy, &cli.connection).await;
             let pw = rpassword::prompt_password(t!("cli.password_prompt", name = name).as_ref())
@@ -575,6 +623,8 @@ mod completion_tests {
         assert_eq!(complete(&["-c", "x", "--lang", "=", "hr", ""]), expected);
         assert_eq!(complete(&["help", ""]), expected);
         assert_eq!(complete(&["imp"]), set(&["import-vpn", "import-legacy"]));
+        assert_eq!(complete(&["exp"]), set(&["export-vpn", "export-legacy"]));
+        assert_eq!(complete(&["export-vpn", ""]), set(&[]));
         assert_eq!(complete(&["up", ""]), set(&[]));
         assert_eq!(complete(&["bypass", ""]), set(&["on", "off"]));
         assert_eq!(complete(&["bypass", "on", ""]), set(&[]));
@@ -623,6 +673,11 @@ mod completion_tests {
         assert_eq!(complete_in(setup, &["import-vpn", "--name", "x", "m"]), set(&["my office.VPN"]));
         assert_eq!(complete_in(setup, &["import-vpn", "a.vpn", ""]), set(&[]));
         assert_eq!(complete_in(setup, &["save", ""]), set(&["b.toml", "dir"]));
+        assert_eq!(
+            complete_in(setup, &["export-vpn", "-o", ""]),
+            set(&["a.vpn", "my office.VPN", "b.toml", "c.conf", "dir"])
+        );
+        assert_eq!(complete_in(setup, &["export-legacy", "--output", "=", "c"]), set(&["c.conf"]));
         assert_eq!(
             complete_in(setup, &["import-legacy", ""]),
             set(&["a.vpn", "my office.VPN", "b.toml", "c.conf", "dir"])
