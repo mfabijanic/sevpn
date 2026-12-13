@@ -144,6 +144,38 @@ impl VpnClient {
         Err(SevpnError::new(ErrorCode::VpnClient, "vpnclient does not respond"))
     }
 
+    /// Stop and start the SoftEther VPN Client service; all its sessions end.
+    pub async fn restart(&self) -> Result<(), SevpnError> {
+        info!("Restarting SoftEther VPN Client ({})", self.dir.display());
+        let status = Command::new(self.dir.join("vpnclient"))
+            .arg("stop")
+            .current_dir(&self.dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .status()
+            .await
+            .map_err(|e| SevpnError::new(ErrorCode::VpnClient, e.to_string()))?;
+        if !status.success() {
+            return Err(SevpnError::new(ErrorCode::VpnClient, "vpnclient stop failed"));
+        }
+        for _ in 0..20 {
+            if !self.is_running().await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        self.ensure_running().await
+    }
+
+    /// Another account than `account` is connected or connecting.
+    pub async fn others_active(&self, account: &str) -> Result<bool, VpnCmdError> {
+        Ok(self
+            .accounts()
+            .await?
+            .iter()
+            .any(|a| !a.name.eq_ignore_ascii_case(account) && !a.status.eq_ignore_ascii_case("Offline")))
+    }
+
     pub async fn accounts(&self) -> Result<Vec<AccountRow>, VpnCmdError> {
         let out = self.cmd("AccountList", &[]).await?;
         Ok(vpncmd::parse_records(&out)

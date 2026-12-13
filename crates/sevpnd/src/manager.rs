@@ -665,7 +665,10 @@ impl Manager {
             });
         }
 
-        // 4. SoftEther session.
+        // 4. The virtual adapter, before trying a session that could not carry traffic.
+        self.ensure_link(name, conn, true).await?;
+
+        // 5. SoftEther session.
         let established = |items: &std::collections::BTreeMap<String, String>| {
             items.get("Session Status").map(|s| vpncmd::is_established(s)).unwrap_or(false)
         };
@@ -698,20 +701,16 @@ impl Manager {
         }
         info!("{name}: VPN session established");
 
-        // 5. The tap device must exist (it can be removed by other tools).
+        // 6. The tap device must still exist; vpnclient is not restarted now, the session is up.
         if !self.wait_link(&iface, 5).await {
-            warn!("{name}: {iface} missing, re-enabling the virtual adapter");
-            vpn.nic_reset(&conn.nic).await?;
-            if !self.wait_link(&iface, 10).await {
-                return Err(err(ErrorCode::Network, format!("{iface} does not exist")));
-            }
+            self.ensure_link(name, conn, false).await?;
         }
 
-        // 6. IP configuration.
+        // 7. IP configuration.
         self.set_state(name, ConnState::Configuring, None).await;
         self.backend_up(name, conn, &iface).await?;
 
-        // 7. Local networks outside the VPN, IPv6 leak protection.
+        // 8. Local networks outside the VPN, IPv6 leak protection.
         self.update_default_pins(name, conn, &iface).await;
         self.update_local_access(name, conn, &iface).await;
         self.update_leak_protection(name, conn, &iface).await;
@@ -908,6 +907,41 @@ impl Manager {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         false
+    }
+
+    /// The tap device `vpn_<nic>` must exist: other tools can remove it, and vpnclient can
+    /// lose it. Re-enable the adapter; if that does not help and `allow_restart` is set and no
+    /// other session would end, restart vpnclient (as `vpnclient stop`/`start` by hand).
+    async fn ensure_link(&self, name: &str, conn: &Connection, allow_restart: bool) -> Result<(), SevpnError> {
+        let iface = conn.interface();
+        if self.netlink.link_exists(&iface).await {
+            return Ok(());
+        }
+        let vpn = self.vpn()?;
+        warn!("{name}: {iface} missing, re-enabling the virtual adapter {}", conn.nic);
+        vpn.ensure_nic(&conn.nic).await?;
+        if let Err(e) = vpn.nic_reset(&conn.nic).await {
+            warn!("{name}: re-enabling {} failed: {}", conn.nic, e.message);
+        }
+        if self.wait_link(&iface, 5).await {
+            info!("{name}: {iface} is back");
+            return Ok(());
+        }
+        if !allow_restart {
+            return Err(err(ErrorCode::AdapterMissing, iface));
+        }
+        if vpn.others_active(conn.account_name(name)).await? {
+            warn!("{name}: {iface} still missing; not restarting vpnclient, another connection is active");
+            return Err(err(ErrorCode::AdapterMissing, iface));
+        }
+        warn!("{name}: {iface} still missing, restarting vpnclient");
+        vpn.restart().await?;
+        vpn.ensure_nic(&conn.nic).await?;
+        if self.wait_link(&iface, 10).await {
+            info!("{name}: {iface} is back after restarting vpnclient");
+            return Ok(());
+        }
+        Err(err(ErrorCode::AdapterMissing, iface))
     }
 
     async fn backend_up(&self, name: &str, conn: &Connection, iface: &str) -> Result<(), SevpnError> {
@@ -1263,6 +1297,14 @@ impl Manager {
             let _ = writeln!(o, "\n== Network ({}) ==", st.net.backend);
         }
         let _ = writeln!(o, "link {iface}: {}", if self.netlink.link_exists(&iface).await { "present" } else { "missing" });
+        if let Ok(vpn) = self.vpn() {
+            let adapter = match vpn.nics().await {
+                Ok(nics) if nics.iter().any(|n| n.eq_ignore_ascii_case(&conn.nic)) => "known to vpnclient",
+                Ok(_) => "not known to vpnclient",
+                Err(_) => "unknown (vpnclient does not answer)",
+            };
+            let _ = writeln!(o, "virtual adapter {}: {adapter}", conn.nic);
+        }
         let _ = writeln!(o, "addresses: {}", self.netlink.addresses(&iface).await.join(", "));
         let _ = writeln!(o, "gateway: {}", st.net.gateway);
         let _ = writeln!(o, "dns: {}", st.net.dns.join(", "));
@@ -1444,11 +1486,11 @@ impl Manager {
                 }
                 if !self.backend_is_up(name, &conn, &iface).await {
                     info!("{name}: re-applying network configuration");
-                    if !self.netlink.link_exists(&iface).await {
-                        let _ = vpn.nic_reset(&conn.nic).await;
-                        self.wait_link(&iface, 10).await;
-                    }
-                    if let Err(e) = self.backend_up(name, &conn, &iface).await {
+                    let up = match self.ensure_link(name, &conn, false).await {
+                        Ok(()) => self.backend_up(name, &conn, &iface).await,
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = up {
                         let (code, param) = e.code();
                         warn!("{name}: {code:?} {param}");
                         self.set_state(name, ConnState::Reconnecting, Some(ErrorInfo { code, param })).await;

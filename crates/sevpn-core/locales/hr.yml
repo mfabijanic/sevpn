@@ -18,6 +18,7 @@ error.no_dhcp_client: "Nije pronađen DHCP klijent (instalirajte NetworkManager 
 error.busy: "Veza \"%{param}\" je zauzeta, pokušajte ponovno."
 error.import_failed: "Uvoz nije uspio: %{param}"
 error.export_failed: "Izvoz nije uspio: %{param}"
+error.adapter_missing: "Virtualni mrežni adapter %{param} ne postoji i nije ga bilo moguće ponovno stvoriti. Ponovno pokrenite SoftEther VPN Client (vpnclient stop, vpnclient start)."
 error.failed: "Greška: %{param}"
 error.daemon_not_running: "Servis sevpnd nije pokrenut (systemctl enable --now sevpnd)."
 # Connection states

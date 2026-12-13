@@ -18,6 +18,7 @@ error.no_dhcp_client: "No DHCP client found (install NetworkManager or dhclient)
 error.busy: "Connection \"%{param}\" is busy, try again."
 error.import_failed: "Import failed: %{param}"
 error.export_failed: "Export failed: %{param}"
+error.adapter_missing: "The virtual network adapter %{param} does not exist and could not be created again. Restart the SoftEther VPN Client (vpnclient stop, vpnclient start)."
 error.failed: "Error: %{param}"
 error.daemon_not_running: "The sevpnd service is not running (systemctl enable --now sevpnd)."
 # Connection states

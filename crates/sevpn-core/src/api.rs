@@ -30,6 +30,7 @@ pub enum ErrorCode {
     Busy,
     ImportFailed,
     ExportFailed,
+    AdapterMissing,
     BypassNotAllowed,
     Failed,
 }
@@ -55,6 +56,7 @@ impl ErrorCode {
             ErrorCode::Busy => "busy",
             ErrorCode::ImportFailed => "import_failed",
             ErrorCode::ExportFailed => "export_failed",
+            ErrorCode::AdapterMissing => "adapter_missing",
             ErrorCode::BypassNotAllowed => "bypass_not_allowed",
             ErrorCode::Failed => "failed",
         }
@@ -95,6 +97,7 @@ pub enum SevpnError {
     Busy(String),
     ImportFailed(String),
     ExportFailed(String),
+    AdapterMissing(String),
     BypassNotAllowed(String),
     Failed(String),
 }
@@ -121,6 +124,7 @@ impl SevpnError {
             ErrorCode::Busy => SevpnError::Busy(p),
             ErrorCode::ImportFailed => SevpnError::ImportFailed(p),
             ErrorCode::ExportFailed => SevpnError::ExportFailed(p),
+            ErrorCode::AdapterMissing => SevpnError::AdapterMissing(p),
             ErrorCode::BypassNotAllowed => SevpnError::BypassNotAllowed(p),
             ErrorCode::Failed => SevpnError::Failed(p),
         }
@@ -149,6 +153,7 @@ impl SevpnError {
             Busy(p) => (ErrorCode::Busy, p.clone()),
             ImportFailed(p) => (ErrorCode::ImportFailed, p.clone()),
             ExportFailed(p) => (ErrorCode::ExportFailed, p.clone()),
+            AdapterMissing(p) => (ErrorCode::AdapterMissing, p.clone()),
             BypassNotAllowed(p) => (ErrorCode::BypassNotAllowed, p.clone()),
             Failed(p) => (ErrorCode::Failed, p.clone()),
         }
