@@ -29,6 +29,20 @@ impl AuthType {
             AuthType::Radius => "radius",
         }
     }
+
+    /// The type behind vpncmd's `AccountGet` "Authentication Type" text
+    /// ("Standard Password Authentication", "RADIUS or NT Domain Authentication");
+    /// `None` for the other SoftEther types (anonymous, certificate, smart card).
+    pub fn from_account_get(text: &str) -> Option<AuthType> {
+        let text = text.trim();
+        if text.starts_with("Standard Password") {
+            Some(AuthType::Standard)
+        } else if text.starts_with("RADIUS") {
+            Some(AuthType::Radius)
+        } else {
+            None
+        }
+    }
 }
 
 /// How the default route is handled.
@@ -428,6 +442,14 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auth_type_from_account_get() {
+        assert_eq!(AuthType::from_account_get("Standard Password Authentication"), Some(AuthType::Standard));
+        assert_eq!(AuthType::from_account_get("RADIUS or NT Domain Authentication"), Some(AuthType::Radius));
+        assert_eq!(AuthType::from_account_get("Anonymous Authentication"), None);
+        assert_eq!(AuthType::from_account_get("-"), None);
+    }
 
     fn sample() -> Connection {
         Connection {

@@ -338,6 +338,12 @@ impl VpnClient {
         Ok(())
     }
 
+    /// The "Authentication Type" vpnclient has for the account (`AccountGet`), as vpncmd words it.
+    pub async fn auth_type(&self, name: &str) -> Option<String> {
+        let out = self.cmd("AccountGet", &[name]).await.ok()?;
+        vpncmd::parse_items(&out).get("Authentication Type").cloned()
+    }
+
     pub async fn set_password(&self, name: &str, password: &str, auth_type: &str) -> Result<(), VpnCmdError> {
         self.batch(&[format!(
             "AccountPasswordSet {} /PASSWORD:{} /TYPE:{auth_type}",

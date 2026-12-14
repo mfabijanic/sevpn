@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sevpn_core::api::{
     ConnState, ConnectionSummary, ErrorCode, ErrorInfo, NetInfo, SessionInfo, SevpnError, Status,
 };
-use sevpn_core::config::{Connection, RouteMode, network_address, parse_cidr, valid_connection_name};
+use sevpn_core::config::{AuthType, Connection, RouteMode, network_address, parse_cidr, valid_connection_name};
 use sevpn_core::{import, vpncmd};
 use tokio::task::AbortHandle;
 use tracing::{error, info, warn};
@@ -414,7 +414,13 @@ impl Manager {
         }
         let conn = self.load(name)?;
         self.sync_account(name, &conn, &conn.server).await?;
-        self.vpn()?
+        let vpn = self.vpn()?;
+        if let Some(was) = vpn.auth_type(conn.account_name(name)).await
+            && AuthType::from_account_get(&was).is_some_and(|t| t != conn.auth_type)
+        {
+            warn!("{name}: vpnclient had {was}; the configuration sets auth_type = {}", conn.auth_type.as_str());
+        }
+        vpn
             .set_password(conn.account_name(name), password, conn.auth_type.as_vpncmd())
             .await?;
         info!("Password set for {name}");
@@ -640,6 +646,17 @@ impl Manager {
         // cannot resolve the host name, so it gets an address.
         let server = account_server(conn, &server_ips);
         self.sync_account(name, conn, &server).await?;
+        if let Ok(vpn) = self.vpn()
+            && let Some(in_client) = vpn.auth_type(conn.account_name(name)).await
+            && AuthType::from_account_get(&in_client).is_some_and(|t| t != conn.auth_type)
+        {
+            // Set by hand in vpncmd: the next password from sevpn switches it back.
+            warn!(
+                "{name}: vpnclient uses {in_client} but auth_type = {} in the configuration; \
+                 setting the password from sevpn will switch it",
+                conn.auth_type.as_str()
+            );
+        }
 
         // 3. Kill switch.
         let local_nets = self.local_nets(conn).await;
@@ -1291,13 +1308,18 @@ impl Manager {
             let account = conn.account_name(name);
             // The authentication type vpnclient has for the account, next to the configured one:
             // a mismatch, or a wrong password, makes the server reject the login.
-            let in_client = vpn
-                .cmd("AccountGet", &[account])
-                .await
-                .ok()
-                .and_then(|out| vpncmd::parse_items(&out).get("Authentication Type").cloned())
-                .unwrap_or_else(|| "-".into());
-            let _ = writeln!(o, "auth: {} (vpnclient: {in_client})", conn.auth_type.as_str());
+            let in_client = vpn.auth_type(account).await;
+            let mismatch = in_client
+                .as_deref()
+                .and_then(AuthType::from_account_get)
+                .is_some_and(|t| t != conn.auth_type);
+            let _ = writeln!(
+                o,
+                "auth: {} (vpnclient: {}){}",
+                conn.auth_type.as_str(),
+                in_client.as_deref().unwrap_or("-"),
+                if mismatch { " MISMATCH: set auth_type in the configuration, then the password again" } else { "" }
+            );
             match vpn.last_failure(None, account) {
                 Some((code, cause)) => {
                     let _ = writeln!(o, "last failure: {cause} (code {code})");
