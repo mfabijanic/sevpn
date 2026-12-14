@@ -1,0 +1,87 @@
+name: Release
+# Builds the Arch Linux package of a version tag and attaches it, with SHA256SUMS and a
+# build provenance attestation, to the GitHub release of that tag.
+#
+#   git push origin vX.Y.Z      builds and uploads; creates a draft release when there is none
+#   Actions > Release > Run     rebuilds an existing tag; uploads only when asked
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to build (vX.Y.Z)
+        required: true
+      upload:
+        description: Attach the package to the release (fails when it already has one)
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - run: pacman -Syu --noconfirm --needed base-devel git rust gtk4 libadwaita
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - name: Check that the tag, Cargo.toml and PKGBUILD agree
+        run: |
+          version=${TAG#v}
+          pkgver=$(sed -n 's/^pkgver=//p' packaging/arch/PKGBUILD)
+          cargo=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          echo "tag $version, PKGBUILD $pkgver, Cargo.toml $cargo"
+          [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && $pkgver == "$version" && $cargo == "$version" ]]
+        shell: bash
+      - name: makepkg as a user (makepkg refuses root)
+        run: |
+          useradd -m builder
+          chown -R builder: "$GITHUB_WORKSPACE"
+          cd packaging/arch
+          su builder -c 'makepkg -f --noconfirm'
+          sha256sum ./*.pkg.tar.zst | sed 's| \./| |' > SHA256SUMS
+          cat SHA256SUMS
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: |
+            packaging/arch/*.pkg.tar.zst
+            packaging/arch/SHA256SUMS
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.event_name == 'push' || inputs.upload
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: dist
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*.pkg.tar.zst
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS
+          if ! gh release view "$TAG" > /dev/null 2>&1; then
+            # A draft: the notes are written by hand before publishing.
+            gh release create "$TAG" --verify-tag --draft --title "sevpn ${TAG#v}" --notes "Notes to follow."
+          fi
+          # No --clobber: a published package and its checksum never change under a user.
+          gh release upload "$TAG" ./*.pkg.tar.zst SHA256SUMS

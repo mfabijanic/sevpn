@@ -33,6 +33,18 @@ changes; "Omarchy theme colors" in Preferences switches this off.
 
 ## Build and install
 
+On Arch Linux / Omarchy (x86_64) the [releases](https://github.com/mfabijanic/sevpn/releases)
+carry a ready package. It is built from the tag by the Release workflow, which also publishes
+a build provenance attestation:
+
+```sh
+sha256sum -c SHA256SUMS
+gh attestation verify sevpn-*.pkg.tar.zst --repo mfabijanic/sevpn   # optional
+sudo pacman -U sevpn-*.pkg.tar.zst
+```
+
+To build it yourself, or on other distributions:
+
 ```sh
 # Arch Linux / Omarchy
 cd packaging/arch && makepkg -si
