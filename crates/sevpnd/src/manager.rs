@@ -1287,6 +1287,26 @@ impl Manager {
             }
         );
         let _ = writeln!(o, "vpnclient: {}", self.vpn.as_ref().map(|v| v.home().display().to_string()).unwrap_or("not found".into()));
+        if let Ok(vpn) = self.vpn() {
+            let account = conn.account_name(name);
+            // The authentication type vpnclient has for the account, next to the configured one:
+            // a mismatch, or a wrong password, makes the server reject the login.
+            let in_client = vpn
+                .cmd("AccountGet", &[account])
+                .await
+                .ok()
+                .and_then(|out| vpncmd::parse_items(&out).get("Authentication Type").cloned())
+                .unwrap_or_else(|| "-".into());
+            let _ = writeln!(o, "auth: {} (vpnclient: {in_client})", conn.auth_type.as_str());
+            match vpn.last_failure(None, account) {
+                Some((code, cause)) => {
+                    let _ = writeln!(o, "last failure: {cause} (code {code})");
+                }
+                None => {
+                    let _ = writeln!(o, "last failure: -");
+                }
+            }
+        }
 
         let _ = writeln!(o, "\n== SoftEther session ==");
         match self.vpn() {
