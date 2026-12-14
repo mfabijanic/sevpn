@@ -37,6 +37,37 @@ pub struct AccountRow {
     pub nic: String,
 }
 
+/// A position in the SoftEther client log.
+#[derive(Debug, Clone, Default)]
+pub struct LogMark {
+    file: Option<PathBuf>,
+    len: u64,
+}
+
+/// Most of a log file read at once: the end of it when it is longer.
+const LOG_READ_MAX: u64 = 256 * 1024;
+
+/// `path` from byte `offset` on, at most its last [`LOG_READ_MAX`] bytes; empty when unreadable.
+fn read_from(path: &Path, offset: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else { return String::new() };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = offset.min(len).max(len.saturating_sub(LOG_READ_MAX));
+    let mut buf = Vec::new();
+    if f.seek(SeekFrom::Start(start)).is_err() || f.take(LOG_READ_MAX).read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if start > offset {
+        // Started inside a line: drop the partial first line.
+        text = text.split_once('\n').map(|(_, rest)| rest.to_string()).unwrap_or_default();
+    }
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text
+}
+
 #[derive(Clone)]
 pub struct VpnClient {
     paths: ClientPaths,
@@ -52,6 +83,52 @@ impl VpnClient {
     /// Directory of the `vpnclient` binary, with its configuration and `client_log`.
     pub fn home(&self) -> &Path {
         &self.paths.home
+    }
+
+    /// The client's daily logs (`client_log/client_YYYYMMDD.log`), oldest first.
+    fn log_files(&self) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(self.paths.home.join("client_log"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "log"))
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// The end of the client log now, to read later only what was written after it.
+    pub fn log_mark(&self) -> LogMark {
+        let file = self.log_files().pop();
+        let len = file.as_ref().and_then(|f| std::fs::metadata(f).ok()).map(|m| m.len()).unwrap_or(0);
+        LogMark { file, len }
+    }
+
+    /// The last failure the client log reports for `account` (SoftEther error code and cause):
+    /// written after `mark`, or in the end of the latest log without one.
+    pub fn last_failure(&self, mark: Option<&LogMark>, account: &str) -> Option<(u32, String)> {
+        let files = self.log_files();
+        let mut text = String::new();
+        match mark {
+            Some(LogMark { file: Some(marked), len }) => {
+                // The marked log from the mark on, and the logs of the following days.
+                for f in files.iter().filter(|f| *f >= marked) {
+                    text.push_str(&read_from(f, if f == marked { *len } else { 0 }));
+                }
+            }
+            Some(LogMark { file: None, .. }) => {
+                for f in &files {
+                    text.push_str(&read_from(f, 0));
+                }
+            }
+            None => {
+                if let Some(f) = files.last() {
+                    text.push_str(&read_from(f, 0));
+                }
+            }
+        }
+        vpncmd::last_failure(&text, account)
     }
 
     async fn run_args(&self, args: &[String]) -> Result<String, VpnCmdError> {

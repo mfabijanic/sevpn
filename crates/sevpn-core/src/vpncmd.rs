@@ -115,6 +115,46 @@ pub fn parse_records(output: &str) -> Vec<BTreeMap<String, String>> {
 }
 
 /// Session status value meaning the VPN session is established.
+/// SoftEther error: user authentication failed (wrong password or authentication type).
+pub const ERR_AUTH_FAILED: u32 = 9;
+
+/// The last failure the SoftEther client log (`client_log/client_YYYYMMDD.log`) reports for
+/// `account` since its latest connection attempt began: the SoftEther error code and the cause.
+///
+/// `AccountStatusGet` only says "Retrying" while vpnclient tries again; the cause is only in
+/// the log, in lines such as
+/// `… VPN Connection Setting "office": The connection has been either disconnected or it
+/// failed. Cause: User authentication failed. (code 9)`. A new attempt begins with
+/// `… Connection processing for VPN Connection Setting "office" has started.`, so failures of
+/// earlier attempts are not reported.
+pub fn last_failure(log: &str, account: &str) -> Option<(u32, String)> {
+    let quoted = format!("\"{account}\"");
+    let tagged = format!("{quoted}:");
+    let mut failure = None;
+    for line in log.lines() {
+        let Some(at) = line.find(&quoted) else { continue };
+        let Some(rest) = line[at..].strip_prefix(&tagged) else {
+            // "Connection processing … has started": a new attempt.
+            failure = None;
+            continue;
+        };
+        if let Some(found) = parse_failure(rest) {
+            failure = Some(found);
+        }
+    }
+    failure
+}
+
+/// `<message> Cause: <cause> (code N)` → (N, cause); the whole message when it has no "Cause:".
+fn parse_failure(text: &str) -> Option<(u32, String)> {
+    let inner = text.trim_end().strip_suffix(')')?;
+    let open = inner.rfind('(')?;
+    let code = inner[open + 1..].split_whitespace().last()?.parse().ok()?;
+    let message = inner[..open].trim();
+    let cause = message.rsplit_once("Cause:").map(|(_, c)| c).unwrap_or(message);
+    Some((code, cause.trim().trim_end_matches('.').to_string()))
+}
+
 pub fn is_established(session_status: &str) -> bool {
     session_status.contains("Connection Completed") || session_status.contains("Session Established")
 }
@@ -171,6 +211,50 @@ pub fn path_arg(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CLIENT_LOG: &str = "\
+2026-12-14 08:41:13.233 Connection processing for VPN Connection Setting \"office\" has started.
+2026-12-14 08:41:13.233 VPN Connection Setting \"office\": Connection operation starting (this is now 1 times).
+2026-12-14 08:41:14.069 VPN Connection Setting \"office\": The connection has been either disconnected or it failed. Cause: User authentication failed. (code 9)
+2026-12-14 08:41:29.077 VPN Connection Setting \"office\": Connection operation starting (this is now 2 times).
+2026-12-14 08:41:29.169 VPN Connection Setting \"home vpn\": The connection has been either disconnected or it failed. Cause: Connection to the server failed. Check network connection and make sure that address and port number of destination server are correct. (code 1)
+";
+
+    #[test]
+    fn last_failure_auth() {
+        assert_eq!(last_failure(CLIENT_LOG, "office"), Some((ERR_AUTH_FAILED, "User authentication failed".into())));
+    }
+
+    #[test]
+    fn last_failure_account_with_space() {
+        let (code, cause) = last_failure(CLIENT_LOG, "home vpn").unwrap();
+        assert_eq!(code, 1);
+        assert!(cause.starts_with("Connection to the server failed"));
+    }
+
+    #[test]
+    fn last_failure_only_for_the_account() {
+        assert_eq!(last_failure(CLIENT_LOG, "offi"), None);
+        assert_eq!(last_failure(CLIENT_LOG, "other"), None);
+    }
+
+    #[test]
+    fn last_failure_forgets_earlier_attempts() {
+        let log = format!(
+            "{CLIENT_LOG}2026-12-14 09:00:00.000 Connection processing for VPN Connection Setting \"office\" has started.\n"
+        );
+        assert_eq!(last_failure(&log, "office"), None);
+        let later = format!(
+            "{log}2026-12-14 09:00:01.000 VPN Connection Setting \"office\": The connection has been either disconnected or it failed. Cause: The command has been canceled by user. (code 6)\n"
+        );
+        assert_eq!(last_failure(&later, "office"), Some((6, "The command has been canceled by user".into())));
+    }
+
+    #[test]
+    fn failure_without_cause_label() {
+        assert_eq!(parse_failure(": Verbindung fehlgeschlagen (Code 9)"), Some((9, ": Verbindung fehlgeschlagen".into())));
+        assert_eq!(parse_failure(": Connection operation starting (this is now 2 times)."), None);
+    }
 
     #[test]
     fn absolute_path_is_not_a_parameter() {

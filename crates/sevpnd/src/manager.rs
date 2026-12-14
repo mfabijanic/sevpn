@@ -665,6 +665,9 @@ impl Manager {
         let established = |items: &std::collections::BTreeMap<String, String>| {
             items.get("Session Status").map(|s| vpncmd::is_established(s)).unwrap_or(false)
         };
+        // vpnclient reports why an attempt failed only in its log (the status says
+        // "Retrying"): read what it writes from here on.
+        let mark = vpn.log_mark();
         let already = vpn.status(&account).await.map(|i| established(&i)).unwrap_or(false);
         if !already {
             info!("{name}: connecting account {account}");
@@ -672,6 +675,7 @@ impl Manager {
         }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(u64::from(conn.connect_timeout));
         let mut last = String::new();
+        let mut failure: Option<String> = None;
         loop {
             match vpn.status(&account).await {
                 Ok(items) => {
@@ -680,15 +684,32 @@ impl Manager {
                         self.update_session(name, items);
                         break;
                     }
+                    if let Some((code, cause)) = vpn.last_failure(Some(&mark), &account) {
+                        if code == vpncmd::ERR_AUTH_FAILED {
+                            // Trying again cannot help, and repeated failures can lock the account.
+                            warn!("{name}: {cause} (code {code})");
+                            let _ = vpn.disconnect(&account).await;
+                            return Err(err(ErrorCode::AuthFailed, conn.username.clone()));
+                        }
+                        failure = Some(format!("{cause} (code {code})"));
+                    }
                 }
                 Err(e) if e.code == ERR_ACCOUNT_INACTIVE => {
-                    return Err(err(ErrorCode::SessionFailed, if last.is_empty() { e.message } else { last }));
+                    let cause = vpn.last_failure(Some(&mark), &account);
+                    if let Some((vpncmd::ERR_AUTH_FAILED, _)) = cause {
+                        return Err(err(ErrorCode::AuthFailed, conn.username.clone()));
+                    }
+                    let param = cause
+                        .map(|(code, cause)| format!("{cause} (code {code})"))
+                        .or(failure)
+                        .unwrap_or(if last.is_empty() { e.message } else { last });
+                    return Err(err(ErrorCode::SessionFailed, param));
                 }
                 Err(e) => return Err(e.into()),
             }
             if tokio::time::Instant::now() > deadline {
                 let _ = vpn.disconnect(&account).await;
-                return Err(err(ErrorCode::SessionTimeout, last));
+                return Err(err(ErrorCode::SessionTimeout, failure.unwrap_or(last)));
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
@@ -1498,21 +1519,27 @@ impl Manager {
                 }
             }
             Err(e) if e.code == ERR_ACCOUNT_INACTIVE => {
-                // SoftEther gave up retrying.
-                let last = self
-                    .runtimes
-                    .lock()
-                    .unwrap()
-                    .get(name)
-                    .map(|r| r.session.status.clone())
-                    .unwrap_or_default();
+                // SoftEther gave up retrying; its log says why.
+                let error = match vpn.last_failure(None, &account) {
+                    Some((vpncmd::ERR_AUTH_FAILED, _)) => {
+                        ErrorInfo { code: ErrorCode::AuthFailed, param: conn.username.clone() }
+                    }
+                    Some((code, cause)) => {
+                        ErrorInfo { code: ErrorCode::SessionFailed, param: format!("{cause} (code {code})") }
+                    }
+                    None => {
+                        let last = self
+                            .runtimes
+                            .lock()
+                            .unwrap()
+                            .get(name)
+                            .map(|r| r.session.status.clone())
+                            .unwrap_or_default();
+                        ErrorInfo { code: ErrorCode::SessionFailed, param: last }
+                    }
+                };
                 self.dropped(name, &conn).await;
-                self.set_state(
-                    name,
-                    ConnState::Failed,
-                    Some(ErrorInfo { code: ErrorCode::SessionFailed, param: last }),
-                )
-                .await;
+                self.set_state(name, ConnState::Failed, Some(error)).await;
             }
             Err(e) => {
                 warn!("{name}: vpncmd: {} ({})", e.message, e.code);
