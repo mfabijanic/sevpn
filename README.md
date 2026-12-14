@@ -20,9 +20,15 @@ changes; "Omarchy theme colors" in Preferences switches this off.
 
 ## Requirements
 
-- SoftEther VPN Client (`vpnclient`, `vpncmd`). It is detected in `/opt/softether/vpnclient`,
-  `/usr/libexec/softether/vpnclient`, `/usr/lib/softethervpn/vpnclient`, `PATH`, or the
-  directory set in `/etc/sevpn/daemon.toml`.
+- SoftEther VPN Client (`vpnclient`, `vpncmd`), preferably from a package: on Arch Linux and
+  Omarchy the AUR package `softethervpn` (`yay -S softethervpn`). Leave its
+  `softethervpn-client.service` disabled: sevpnd starts and stops `vpnclient` itself. The client
+  is detected in the package locations (`/usr/lib/softethervpn`, `/usr/libexec/softether`,
+  `/usr/lib/softether`), then in `/opt/softether/vpnclient`, `/opt/vpnclient`,
+  `/usr/local/vpnclient` and `PATH`, or in the directory set as `vpnclient_dir` in
+  `/etc/sevpn/daemon.toml`. sevpnd runs it as root, so it uses only a client that root owns and
+  that is not writable by others (also every directory above it); a client unpacked by hand into
+  a directory you own is skipped with a warning in the journal.
 - GTK ≥ 4.16 and libadwaita ≥ 1.6, polkit, D-Bus. NetworkManager is recommended.
 
 ## Build and install
@@ -47,6 +53,12 @@ binaries link against its libraries. Use `--local` to build on the current syste
 
 Connecting needs no administrator password for the active local user (polkit
 `net.sevpn.connect`). Editing, importing and setting passwords do (`net.sevpn.configure`).
+
+When the VPN server rejects the login, connecting stops at once with "The VPN server rejected
+the login" instead of trying again: set the password again (`sevpnctl -c <name> password`, or edit
+the connection) and check the authentication type (`auth_type`: `standard` for a password the VPN
+server checks, `radius` for RADIUS or a Windows domain). `sevpnctl -c <name> diag` shows the
+authentication type and the last failure the SoftEther VPN Client reported.
 
 ## Connections
 
