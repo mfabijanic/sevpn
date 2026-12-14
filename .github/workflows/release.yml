@@ -27,8 +27,8 @@ jobs:
     runs-on: ubuntu-latest
     container: archlinux:latest
     steps:
-      - run: pacman -Syu --noconfirm --needed base-devel git rust gtk4 libadwaita
-      - uses: actions/checkout@v4
+      - run: pacman -Syu --noconfirm --needed base-devel git rust gtk4 libadwaita dbus polkit
+      - uses: actions/checkout@v5
         with:
           ref: ${{ env.TAG }}
       - name: Check that the tag, Cargo.toml and PKGBUILD agree
