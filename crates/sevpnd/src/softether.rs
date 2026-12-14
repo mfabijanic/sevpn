@@ -10,6 +10,8 @@ use sevpn_core::vpncmd;
 use tokio::process::Command;
 use tracing::{debug, info};
 
+use crate::settings::ClientPaths;
+
 const VPNCMD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Error reported by vpncmd (exit code = SoftEther error code).
@@ -37,27 +39,28 @@ pub struct AccountRow {
 
 #[derive(Clone)]
 pub struct VpnClient {
-    dir: PathBuf,
+    paths: ClientPaths,
     host: String,
     state_dir: PathBuf,
 }
 
 impl VpnClient {
-    pub fn new(dir: PathBuf, host: String, state_dir: PathBuf) -> Self {
-        VpnClient { dir, host, state_dir }
+    pub fn new(paths: ClientPaths, host: String, state_dir: PathBuf) -> Self {
+        VpnClient { paths, host, state_dir }
     }
 
-    pub fn dir(&self) -> &Path {
-        &self.dir
+    /// Directory of the `vpnclient` binary, with its configuration and `client_log`.
+    pub fn home(&self) -> &Path {
+        &self.paths.home
     }
 
     async fn run_args(&self, args: &[String]) -> Result<String, VpnCmdError> {
-        let mut cmd = Command::new(self.dir.join("vpncmd"));
+        let mut cmd = Command::new(&self.paths.vpncmd);
         cmd.arg(&self.host)
             .arg("/CLIENT")
             .arg("/CSV")
             .args(args)
-            .current_dir(&self.dir)
+            .current_dir(&self.paths.home)
             .env("LANG", "C")
             .kill_on_drop(true)
             .stdin(std::process::Stdio::null());
@@ -123,10 +126,10 @@ impl VpnClient {
         if self.is_running().await {
             return Ok(());
         }
-        info!("Starting SoftEther VPN Client ({})", self.dir.display());
-        let status = Command::new(self.dir.join("vpnclient"))
+        info!("Starting SoftEther VPN Client ({})", self.paths.vpnclient.display());
+        let status = Command::new(&self.paths.vpnclient)
             .arg("start")
-            .current_dir(&self.dir)
+            .current_dir(&self.paths.home)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .status()
@@ -146,10 +149,10 @@ impl VpnClient {
 
     /// Stop and start the SoftEther VPN Client service; all its sessions end.
     pub async fn restart(&self) -> Result<(), SevpnError> {
-        info!("Restarting SoftEther VPN Client ({})", self.dir.display());
-        let status = Command::new(self.dir.join("vpnclient"))
+        info!("Restarting SoftEther VPN Client ({})", self.paths.vpnclient.display());
+        let status = Command::new(&self.paths.vpnclient)
             .arg("stop")
-            .current_dir(&self.dir)
+            .current_dir(&self.paths.home)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .status()

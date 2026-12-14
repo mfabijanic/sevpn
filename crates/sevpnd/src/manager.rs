@@ -128,16 +128,9 @@ impl Manager {
         set_mode(&settings.state_dir, 0o700);
         set_mode(&settings.connections_dir, 0o700);
 
-        let vpn = settings.find_vpnclient_dir().filter(|dir| {
-            let ok = dir.join("vpnclient").is_file() && dir.join("vpncmd").is_file();
-            if !ok {
-                warn!("vpnclient/vpncmd not found in {}", dir.display());
-            }
-            ok
-        });
-        let vpn = vpn.map(|dir| {
-            info!("SoftEther VPN Client: {}", dir.display());
-            VpnClient::new(dir, settings.vpncmd_host.clone(), settings.state_dir.clone())
+        let vpn = settings.find_vpnclient().map(|paths| {
+            info!("SoftEther VPN Client: {} (vpncmd {})", paths.home.display(), paths.vpncmd.display());
+            VpnClient::new(paths, settings.vpncmd_host.clone(), settings.state_dir.clone())
         });
         if vpn.is_none() {
             warn!("SoftEther VPN Client (vpnclient + vpncmd) not found; set vpnclient_dir in daemon.toml");
@@ -1221,7 +1214,7 @@ impl Manager {
             .collect::<Vec<_>>()
             .join("\n");
         if let Ok(vpn) = self.vpn() {
-            let dir = vpn.dir().join("client_log");
+            let dir = vpn.home().join("client_log");
             let latest = std::fs::read_dir(&dir)
                 .into_iter()
                 .flatten()
@@ -1272,7 +1265,7 @@ impl Manager {
                 Backend::Script(_) => "built-in (dhclient)",
             }
         );
-        let _ = writeln!(o, "vpnclient: {}", self.vpn.as_ref().map(|v| v.dir().display().to_string()).unwrap_or("not found".into()));
+        let _ = writeln!(o, "vpnclient: {}", self.vpn.as_ref().map(|v| v.home().display().to_string()).unwrap_or("not found".into()));
 
         let _ = writeln!(o, "\n== SoftEther session ==");
         match self.vpn() {
