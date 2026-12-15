@@ -11,12 +11,12 @@ jobs:
     container: registry.fedoraproject.org/fedora:latest
     steps:
       - run: dnf -y install --setopt=install_weak_deps=False git rust cargo clippy gcc pkgconf-pkg-config gtk4-devel libadwaita-devel
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
   audit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: cargo install --locked cargo-audit
       - run: cargo audit
