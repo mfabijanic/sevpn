@@ -212,6 +212,26 @@ pub fn path_arg(path: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn udp_acceleration_state() {
+        use crate::api::UdpAcceleration;
+        let session = |active: &str, supported: &str| {
+            let mut items = BTreeMap::new();
+            if !active.is_empty() {
+                items.insert("UDP Acceleration is Active".to_string(), active.to_string());
+            }
+            if !supported.is_empty() {
+                items.insert("UDP Acceleration is Supported".to_string(), supported.to_string());
+            }
+            session_info(items).udp_acceleration_state()
+        };
+        assert_eq!(session("Yes", "Yes"), UdpAcceleration::Active);
+        assert_eq!(session("No", "Yes"), UdpAcceleration::NotGettingThrough);
+        assert_eq!(session("No", "No"), UdpAcceleration::Unsupported);
+        assert_eq!(session("", ""), UdpAcceleration::Unknown);
+        assert_eq!(UdpAcceleration::Unknown.text_key(), None);
+    }
+
     const CLIENT_LOG: &str = "\
 2026-12-14 08:41:13.233 Connection processing for VPN Connection Setting \"office\" has started.
 2026-12-14 08:41:13.233 VPN Connection Setting \"office\": Connection operation starting (this is now 1 times).

@@ -632,7 +632,11 @@ impl Component for App {
                                                         set_wrap_mode: gtk::pango::WrapMode::Word,
                                                         set_justify: gtk::Justification::Right,
                                                         #[watch]
-                                                        set_label: &model.st(|s| s.session.udp_acceleration.clone()),
+                                                        set_label: &model.st(|s| {
+                                                            s.session.udp_acceleration_state().text_key()
+                                                                .map(|k| t!(k).into_owned())
+                                                                .unwrap_or_else(|| s.session.udp_acceleration.clone())
+                                                        }),
                                                     },
                                                 },
                                                 adw::ActionRow {

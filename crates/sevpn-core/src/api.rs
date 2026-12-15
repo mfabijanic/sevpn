@@ -294,6 +294,42 @@ pub struct SessionInfo {
     pub raw: BTreeMap<String, String>,
 }
 
+/// UDP acceleration of a session, from vpnclient's "UDP Acceleration is Active" and
+/// "UDP Acceleration is Supported" items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UdpAcceleration {
+    Active,
+    /// Client and server allow it, but UDP to the server does not get through, so TCP is used.
+    NotGettingThrough,
+    Unsupported,
+    /// vpnclient did not say.
+    Unknown,
+}
+
+impl UdpAcceleration {
+    /// Translation key of the text for people, `None` when unknown.
+    pub fn text_key(self) -> Option<&'static str> {
+        match self {
+            UdpAcceleration::Active => Some("udp.active"),
+            UdpAcceleration::NotGettingThrough => Some("udp.not_getting_through"),
+            UdpAcceleration::Unsupported => Some("udp.unsupported"),
+            UdpAcceleration::Unknown => None,
+        }
+    }
+}
+
+impl SessionInfo {
+    pub fn udp_acceleration_state(&self) -> UdpAcceleration {
+        let yes = |key: &str| self.raw.get(key).map(|v| v.trim().eq_ignore_ascii_case("yes"));
+        match (yes("UDP Acceleration is Active"), yes("UDP Acceleration is Supported")) {
+            (Some(true), _) => UdpAcceleration::Active,
+            (_, Some(true)) => UdpAcceleration::NotGettingThrough,
+            (_, Some(false)) => UdpAcceleration::Unsupported,
+            _ => UdpAcceleration::Unknown,
+        }
+    }
+}
+
 /// IP configuration of the VPN interface.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct NetInfo {
