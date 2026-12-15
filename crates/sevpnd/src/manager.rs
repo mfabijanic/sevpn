@@ -5,7 +5,7 @@ use std::net::IpAddr;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sevpn_core::api::{
@@ -94,7 +94,9 @@ struct Runtime {
 
 pub struct Manager {
     pub settings: Settings,
-    vpn: Option<VpnClient>,
+    /// The SoftEther VPN Client, once found; looked for again while it is not (see `vpn()`).
+    vpn: OnceLock<VpnClient>,
+    vpn_scanned: Mutex<Option<Instant>>,
     netlink: Netlink,
     backend: Backend,
     runtimes: Mutex<HashMap<String, Runtime>>,
@@ -121,6 +123,14 @@ fn err(code: ErrorCode, param: impl Into<String>) -> SevpnError {
     SevpnError::new(code, param)
 }
 
+/// How often a missing SoftEther VPN Client is looked for again.
+const VPNCLIENT_RESCAN: Duration = Duration::from_secs(5);
+
+/// Whether to look for the client again: never looked, or the last look is old enough.
+fn rescan_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|t| now.saturating_duration_since(t) >= VPNCLIENT_RESCAN)
+}
+
 impl Manager {
     pub async fn new(settings: Settings, bus: zbus::Connection) -> anyhow::Result<Arc<Manager>> {
         std::fs::create_dir_all(&settings.state_dir)?;
@@ -128,12 +138,15 @@ impl Manager {
         set_mode(&settings.state_dir, 0o700);
         set_mode(&settings.connections_dir, 0o700);
 
-        let vpn = settings.find_vpnclient().map(|paths| {
+        let vpn = OnceLock::new();
+        if let Some(paths) = settings.find_vpnclient() {
             info!("SoftEther VPN Client: {} (vpncmd {})", paths.home.display(), paths.vpncmd.display());
-            VpnClient::new(paths, settings.vpncmd_host.clone(), settings.state_dir.clone())
-        });
-        if vpn.is_none() {
-            warn!("SoftEther VPN Client (vpnclient + vpncmd) not found; set vpnclient_dir in daemon.toml");
+            let _ = vpn.set(VpnClient::new(paths, settings.vpncmd_host.clone(), settings.state_dir.clone()));
+        } else {
+            warn!(
+                "SoftEther VPN Client (vpnclient + vpncmd) not found; looking again when it is needed \
+                 (install it, or set vpnclient_dir in daemon.toml)"
+            );
         }
 
         let netlink = Netlink::new()?;
@@ -164,6 +177,7 @@ impl Manager {
         Ok(Arc::new(Manager {
             settings,
             vpn,
+            vpn_scanned: Mutex::new(Some(Instant::now())),
             netlink,
             backend,
             runtimes: Mutex::new(HashMap::new()),
@@ -176,10 +190,31 @@ impl Manager {
         let _ = self.emitter.set(emitter);
     }
 
+    /// The SoftEther VPN Client. A client installed after sevpnd started (for example by a
+    /// setup that installs sevpn first, which D-Bus activation starts at once) is found here,
+    /// looking again at most every few seconds.
     fn vpn(&self) -> Result<&VpnClient, SevpnError> {
-        self.vpn
-            .as_ref()
-            .ok_or_else(|| err(ErrorCode::VpnClient, "vpnclient not found"))
+        if let Some(vpn) = self.vpn.get() {
+            return Ok(vpn);
+        }
+        let not_found = || err(ErrorCode::VpnClient, "vpnclient not found");
+        {
+            let mut scanned = self.vpn_scanned.lock().unwrap();
+            let now = Instant::now();
+            if !rescan_due(*scanned, now) {
+                return self.vpn.get().ok_or_else(not_found);
+            }
+            *scanned = Some(now);
+        }
+        if let Some(paths) = self.settings.find_vpnclient() {
+            let client = VpnClient::new(paths, self.settings.vpncmd_host.clone(), self.settings.state_dir.clone());
+            if self.vpn.set(client).is_ok()
+                && let Some(vpn) = self.vpn.get()
+            {
+                info!("SoftEther VPN Client found: {} (vpncmd {})", vpn.home().display(), vpn.vpncmd().display());
+            }
+        }
+        self.vpn.get().ok_or_else(not_found)
     }
 
     // ------------------------------------------------------------------
@@ -1303,7 +1338,7 @@ impl Manager {
                 Backend::Script(_) => "built-in (dhclient)",
             }
         );
-        let _ = writeln!(o, "vpnclient: {}", self.vpn.as_ref().map(|v| v.home().display().to_string()).unwrap_or("not found".into()));
+        let _ = writeln!(o, "vpnclient: {}", self.vpn().map(|v| v.home().display().to_string()).unwrap_or("not found".into()));
         if let Ok(vpn) = self.vpn() {
             let account = conn.account_name(name);
             // The authentication type vpnclient has for the account, next to the configured one:
@@ -1631,6 +1666,17 @@ fn set_mode(path: &std::path::Path, mode: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_vpnclient_is_looked_for_again_after_a_while() {
+        let t = Instant::now();
+        assert!(rescan_due(None, t));
+        assert!(!rescan_due(Some(t), t));
+        assert!(!rescan_due(Some(t), t + VPNCLIENT_RESCAN - Duration::from_millis(1)));
+        assert!(rescan_due(Some(t), t + VPNCLIENT_RESCAN));
+        // A clock that went backwards does not stop the rescan for good.
+        assert!(!rescan_due(Some(t + Duration::from_secs(60)), t));
+    }
 
     fn up() -> Persisted {
         Persisted {

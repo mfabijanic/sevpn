@@ -80,6 +80,11 @@ impl VpnClient {
         VpnClient { paths, host, state_dir }
     }
 
+    /// The `vpncmd` binary.
+    pub fn vpncmd(&self) -> &Path {
+        &self.paths.vpncmd
+    }
+
     /// Directory of the `vpnclient` binary, with its configuration and `client_log`.
     pub fn home(&self) -> &Path {
         &self.paths.home
