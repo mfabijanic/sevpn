@@ -305,7 +305,7 @@ fn print_status(st: &Status, brief: bool) {
     row(&t!("label.session"), &st.session.status);
     row(&t!("label.server"), &st.session.server);
     row(&t!("label.protocol"), &st.session.protocol);
-    let udp = st.session.udp_acceleration_state().text_key().map(|k| t!(k).into_owned());
+    let udp = st.udp_acceleration_state().text_key().map(|k| t!(k).into_owned());
     row(&t!("label.udp_acceleration"), udp.as_deref().unwrap_or(&st.session.udp_acceleration));
     if let Some(ts) = st.connected_since {
         row(&t!("label.connected_since"), &duration_since(ts));

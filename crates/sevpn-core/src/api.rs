@@ -4,6 +4,7 @@
 //! any language (busctl, Python, shell).
 
 use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use zbus::DBusError;
@@ -299,6 +300,8 @@ pub struct SessionInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UdpAcceleration {
     Active,
+    /// Client and server allow it; vpnclient is still testing UDP, so TCP is used for now.
+    Checking,
     /// Client and server allow it, but UDP to the server does not get through, so TCP is used.
     NotGettingThrough,
     Unsupported,
@@ -306,11 +309,16 @@ pub enum UdpAcceleration {
     Unknown,
 }
 
+/// Seconds after connecting in which "supported but not active" does not yet mean that UDP does
+/// not get through: vpnclient uses UDP only after it has worked for a while.
+const UDP_CHECK_SECS: u64 = 30;
+
 impl UdpAcceleration {
     /// Translation key of the text for people, `None` when unknown.
     pub fn text_key(self) -> Option<&'static str> {
         match self {
             UdpAcceleration::Active => Some("udp.active"),
+            UdpAcceleration::Checking => Some("udp.checking"),
             UdpAcceleration::NotGettingThrough => Some("udp.not_getting_through"),
             UdpAcceleration::Unsupported => Some("udp.unsupported"),
             UdpAcceleration::Unknown => None,
@@ -319,6 +327,7 @@ impl UdpAcceleration {
 }
 
 impl SessionInfo {
+    /// What vpnclient says; [`Status::udp_acceleration_state`] also knows a new connection.
     pub fn udp_acceleration_state(&self) -> UdpAcceleration {
         let yes = |key: &str| self.raw.get(key).map(|v| v.trim().eq_ignore_ascii_case("yes"));
         match (yes("UDP Acceleration is Active"), yes("UDP Acceleration is Supported")) {
@@ -362,6 +371,22 @@ pub struct Status {
     /// Internet traffic and DNS go outside the VPN for now; the VPN networks stay.
     #[serde(default)]
     pub bypass: bool,
+}
+
+impl Status {
+    /// UDP acceleration to show to people.
+    pub fn udp_acceleration_state(&self) -> UdpAcceleration {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        self.udp_acceleration_at(now)
+    }
+
+    fn udp_acceleration_at(&self, now: u64) -> UdpAcceleration {
+        let new = self.connected_since.is_none_or(|ts| now.saturating_sub(ts) < UDP_CHECK_SECS);
+        match self.session.udp_acceleration_state() {
+            UdpAcceleration::NotGettingThrough if new => UdpAcceleration::Checking,
+            state => state,
+        }
+    }
 }
 
 /// Client side proxy of the daemon.
@@ -410,4 +435,24 @@ pub trait Manager1 {
 
     #[zbus(property)]
     fn version(&self) -> zbus::Result<String>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn udp_is_checked_after_connecting() {
+        let state = |active: &str, supported: &str, connected_since, now| {
+            let mut st = Status { connected_since, ..Default::default() };
+            st.session.raw.insert("UDP Acceleration is Active".into(), active.into());
+            st.session.raw.insert("UDP Acceleration is Supported".into(), supported.into());
+            st.udp_acceleration_at(now)
+        };
+        assert_eq!(state("No", "Yes", None, 1000), UdpAcceleration::Checking);
+        assert_eq!(state("No", "Yes", Some(1000), 1005), UdpAcceleration::Checking);
+        assert_eq!(state("No", "Yes", Some(1000), 1030), UdpAcceleration::NotGettingThrough);
+        assert_eq!(state("Yes", "Yes", Some(1000), 1005), UdpAcceleration::Active);
+        assert_eq!(state("No", "No", Some(1000), 1005), UdpAcceleration::Unsupported);
+    }
 }

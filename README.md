@@ -72,11 +72,13 @@ the connection) and check the authentication type (`auth_type`: `standard` for a
 server checks, `radius` for RADIUS or a Windows domain). `sevpnctl -c <name> diag` shows the
 authentication type and the last failure the SoftEther VPN Client reported.
 
-The status shows whether SoftEther's UDP acceleration is in use. It is allowed by default; when the
-status says it is allowed but UDP to the VPN server does not get through, a firewall or NAT in
-front of the server (or on the local network) passes only the TCP connection. The session then
-stays on TCP and works; UDP gives lower latency and better throughput on lossy links (Wi-Fi,
-mobile), and only the network or the server's administrator can open it.
+The status shows whether SoftEther's UDP acceleration is in use. It is allowed by default. For
+up to 30 seconds after connecting the status may say that it is being checked: the session starts
+on TCP and moves to UDP once SoftEther has confirmed that UDP works. When the status then says it
+is allowed on the server but UDP does not get through, a firewall or NAT in front of the server
+(or on the local network) passes only the TCP connection. The session then stays on TCP and
+works; UDP gives lower latency and better throughput on lossy links (Wi-Fi, mobile), and only the
+network or the server's administrator can open it.
 
 ## Connections
 
