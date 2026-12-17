@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/sevpn-core", "crates/sevpnd", "crates/sevpnctl", "crates/sevpn-gui"]
 
 [workspace.package]
-version = "0.6.3"
+version = "0.6.4"
 edition = "2024"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/mfabijanic/sevpn"
